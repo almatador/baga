@@ -1,0 +1,61 @@
+import Fastify from 'fastify';
+import { errorHandler } from './core/errors/error-handler.js';
+import {
+  registerCors,
+  registerHelmet,
+  registerRateLimit,
+  registerSwagger,
+} from './core/plugins/index.js';
+import { registerProtectedRoutes } from './core/security/auth-guards.js';
+import { registerAnalyticsRoutes } from './domains/analytics/routes/analytics.routes.js';
+import { registerAuthRoutes } from './domains/auth/routes/auth.routes.js';
+import { registerCategoriesRoutes } from './domains/categories/routes/categories.routes.js';
+import { registerConversationsRoutes } from './domains/conversations/routes/conversations.routes.js';
+import { registerCustomersRoutes } from './domains/customers/routes/customers.routes.js';
+import { registerInventoryRoutes } from './domains/inventory/routes/inventory.routes.js';
+import { registerDistributionRoutes } from './domains/marketing/routes/marketing.routes.js';
+import { registerOrdersRoutes } from './domains/orders/routes/orders.routes.js';
+import { registerInvoicesRoutes } from './domains/payments/routes/payments.routes.js';
+import { registerProductsRoutes } from './domains/products/routes/products.routes.js';
+import { registerReservationsRoutes } from './domains/reservations/routes/reservations.routes.js';
+import { registerSettingsRoutes } from './domains/settings/routes/settings.routes.js';
+import { registerSuppliersRoutes } from './domains/stores/routes/stores.routes.js';
+import { registerWhatsappRoutes } from './domains/whatsapp/routes/whatsapp.routes.js';
+
+export async function buildApp() {
+  const app = Fastify({
+    logger: false,
+    genReqId: () => crypto.randomUUID(),
+  });
+
+  await registerHelmet(app);
+  await registerCors(app);
+  await registerRateLimit(app);
+  await registerSwagger(app);
+  app.setErrorHandler(errorHandler);
+
+  app.get('/health', async () => ({
+    success: true,
+    status: 'ok',
+    service: 'bagaza-backend',
+    timestamp: new Date().toISOString(),
+  }));
+
+  await app.register(registerAuthRoutes, { prefix: '/auth' });
+
+  await registerProtectedRoutes(app, '/products', registerProductsRoutes);
+  await registerProtectedRoutes(app, '/categories', registerCategoriesRoutes);
+  await registerProtectedRoutes(app, '/customers', registerCustomersRoutes);
+  await registerProtectedRoutes(app, '/inventory', registerInventoryRoutes);
+  await registerProtectedRoutes(app, '/orders', registerOrdersRoutes);
+  await registerProtectedRoutes(app, '/reservations', registerReservationsRoutes);
+  await registerProtectedRoutes(app, '/suppliers', registerSuppliersRoutes);
+  await registerProtectedRoutes(app, '/invoices', registerInvoicesRoutes);
+  await registerProtectedRoutes(app, '/conversations', registerConversationsRoutes);
+  await registerProtectedRoutes(app, '/distribution', registerDistributionRoutes);
+  await registerProtectedRoutes(app, '/whatsapp', registerWhatsappRoutes);
+  await registerProtectedRoutes(app, '/analytics', registerAnalyticsRoutes);
+  await registerProtectedRoutes(app, '/settings', registerSettingsRoutes);
+
+  return app;
+}

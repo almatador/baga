@@ -1,0 +1,69 @@
+import jwt from 'jsonwebtoken';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const { prisma } = vi.hoisted(() => ({
+  prisma: {
+    $transaction: vi.fn(),
+    $queryRaw: vi.fn(),
+    $executeRaw: vi.fn(),
+    audit_logs: {
+      create: vi.fn(),
+    },
+  },
+}));
+
+vi.mock('../dist/core/database/index.js', () => ({ prisma }));
+
+describe('auth service hardening', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prisma.$transaction.mockImplementation(async (operation) => operation(prisma));
+  });
+
+  it('rejects signed JWTs with malformed numeric identifiers without querying the database', async () => {
+    const { verifyAccessToken } = await import('../dist/domains/auth/services/auth.service.js');
+    const token = jwt.sign(
+      { type: 'access', sub: 'not-a-number', sid: '1' },
+      process.env.JWT_SECRET!,
+      { algorithm: 'HS256' },
+    );
+
+    await expect(verifyAccessToken(token)).rejects.toMatchObject({
+      statusCode: 401,
+      code: 'UNAUTHORIZED',
+    });
+    expect(prisma.$queryRaw).not.toHaveBeenCalled();
+  });
+
+  it('rejects expired JWTs without leaking verification details', async () => {
+    const { verifyAccessToken } = await import('../dist/domains/auth/services/auth.service.js');
+    const token = jwt.sign(
+      { type: 'access', sub: '1', sid: '1' },
+      process.env.JWT_SECRET!,
+      { algorithm: 'HS256', expiresIn: -1 },
+    );
+
+    await expect(verifyAccessToken(token)).rejects.toMatchObject({
+      statusCode: 401,
+      code: 'UNAUTHORIZED',
+      message: 'Invalid access token',
+    });
+  });
+
+  it('does not create a rotated refresh session when revocation update affects no rows', async () => {
+    const { refreshSession } = await import('../dist/domains/auth/services/auth.service.js');
+    const future = new Date(Date.now() + 60_000);
+    prisma.$queryRaw
+      .mockResolvedValueOnce([{ id: 1n, user_id: 2n, revoked_at: null, expires_at: future, refresh_token_hash: 'hash' }])
+      .mockResolvedValueOnce([{ id: 2n, username: 'admin', email: null, password_hash: 'hash', status: 'active', failed_login_count: 0, locked_until: null }]);
+    prisma.$executeRaw.mockResolvedValueOnce(0);
+
+    await expect(refreshSession('refresh-token-value')).rejects.toMatchObject({
+      statusCode: 401,
+      code: 'UNAUTHORIZED',
+    });
+
+    const executeSql = prisma.$executeRaw.mock.calls.map((call) => String(call[0]));
+    expect(executeSql.some((sql) => sql.includes('INSERT INTO auth_sessions'))).toBe(false);
+  });
+});

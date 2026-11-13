@@ -1,0 +1,39 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+coverage/
+*.tsbuildinfo
+
+# Environment & secrets — NEVER commit
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+logs/
+npm-debug.log*
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Local databases & dumps (keep prisma/migrations/**/*.sql — never ignore those)
+/*.sql
+*.sqlite
+*.sqlite3
+
+# Stray backups
+*.bak
+*.bak-*
+*.backup
+*.before-*
+
+# AI tooling caches
+.agents/
+.claude/
+.windsurf/

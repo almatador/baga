@@ -1,0 +1,81 @@
+// Proposed auth/RBAC schema additions for prisma/schema.prisma.
+// This file is a review artifact only. It was not applied to the active schema or database.
+
+model auth_users {
+  id                 BigInt          @id @default(autoincrement())
+  username           String          @unique @db.VarChar(100)
+  email              String?         @unique @db.VarChar(255)
+  password_hash      String          @db.VarChar(255)
+  status             auth_user_status @default(active)
+  failed_login_count Int             @default(0)
+  locked_until       DateTime?       @db.DateTime(0)
+  last_login_at      DateTime?       @db.DateTime(0)
+  created_at         DateTime        @default(now()) @db.DateTime(0)
+  updated_at         DateTime        @default(now()) @db.DateTime(0)
+  sessions           auth_sessions[]
+  user_roles         auth_user_roles[]
+
+  @@index([status], map: "idx_auth_users_status")
+  @@index([locked_until], map: "idx_auth_users_locked_until")
+}
+
+model auth_roles {
+  id               BigInt                  @id @default(autoincrement())
+  name             String                  @unique @db.VarChar(100)
+  description      String?                 @db.VarChar(255)
+  created_at       DateTime                @default(now()) @db.DateTime(0)
+  updated_at       DateTime                @default(now()) @db.DateTime(0)
+  user_roles       auth_user_roles[]
+  role_permissions auth_role_permissions[]
+}
+
+model auth_permissions {
+  id               BigInt                  @id @default(autoincrement())
+  name             String                  @unique @db.VarChar(150)
+  description      String?                 @db.VarChar(255)
+  created_at       DateTime                @default(now()) @db.DateTime(0)
+  role_permissions auth_role_permissions[]
+}
+
+model auth_user_roles {
+  user_id BigInt
+  role_id BigInt
+  users   auth_users @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  roles   auth_roles @relation(fields: [role_id], references: [id], onDelete: Cascade)
+
+  @@id([user_id, role_id])
+  @@index([role_id], map: "idx_auth_user_roles_role")
+}
+
+model auth_role_permissions {
+  role_id       BigInt
+  permission_id BigInt
+  roles         auth_roles       @relation(fields: [role_id], references: [id], onDelete: Cascade)
+  permissions   auth_permissions @relation(fields: [permission_id], references: [id], onDelete: Cascade)
+
+  @@id([role_id, permission_id])
+  @@index([permission_id], map: "idx_auth_role_permissions_permission")
+}
+
+model auth_sessions {
+  id                 BigInt     @id @default(autoincrement())
+  user_id            BigInt
+  refresh_token_hash String     @unique @db.Char(64)
+  rotated_to_hash    String?    @db.Char(64)
+  user_agent         String?    @db.VarChar(255)
+  ip_address         String?    @db.VarChar(64)
+  expires_at         DateTime   @db.DateTime(0)
+  revoked_at         DateTime?  @db.DateTime(0)
+  created_at         DateTime   @default(now()) @db.DateTime(0)
+  updated_at         DateTime   @default(now()) @db.DateTime(0)
+  users              auth_users @relation(fields: [user_id], references: [id], onDelete: Cascade)
+
+  @@index([user_id, revoked_at, expires_at], map: "idx_auth_sessions_user_active")
+  @@index([expires_at], map: "idx_auth_sessions_expires_at")
+}
+
+enum auth_user_status {
+  active
+  disabled
+  locked
+}
