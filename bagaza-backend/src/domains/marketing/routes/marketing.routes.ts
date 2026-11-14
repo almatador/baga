@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../../../core/database/index.js';
 import { conflict, bigIdParamSchema, notFound, pageArgs, paginationSchema, sendOk, toInputJson } from '../../../core/http/route-utils.js';
+import { enqueueProductBroadcast } from '../services/distribution.service.js';
 
 const targetSchema = z.object({
   platform: z.enum(['wa_group', 'telegram', 'wa_channel', 'wa_direct']),
@@ -80,7 +81,65 @@ export async function registerDistributionRoutes(app: FastifyInstance) {
     const job = await prisma.distribution_jobs.findUniqueOrThrow({ where: { id } });
     return sendOk(reply, job);
   });
+
+  /**
+   * Builds the WhatsApp message from the product and queues one job per target.
+   * The message is generated server-side so the preview and the sent text are
+   * guaranteed to be identical.
+   */
+  app.post('/broadcast', async (request, reply) => {
+    const body = broadcastSchema.parse(request.body);
+    const result = await enqueueProductBroadcast({
+      productId: body.product_id,
+      targetIds: body.target_ids,
+      priceOverride: body.price_override ?? null,
+      runAt: body.run_at,
+      idempotencyPrefix: body.idempotency_prefix,
+    });
+
+    return sendOk(
+      reply,
+      {
+        message: result.payload.text,
+        images: result.payload.images,
+        queued: result.jobs.length,
+        jobs: result.jobs.map((job) => ({ id: job.id.toString(), status: job.status })),
+      },
+      201,
+    );
+  });
+
+  app.get('/queue', async (_request, reply) => {
+    const [queued, processing, done, failed, next] = await prisma.$transaction([
+      prisma.distribution_jobs.count({ where: { status: 'queued' } }),
+      prisma.distribution_jobs.count({ where: { status: 'processing' } }),
+      prisma.distribution_jobs.count({ where: { status: 'done' } }),
+      prisma.distribution_jobs.count({ where: { status: { in: ['failed', 'dead'] } } }),
+      prisma.distribution_jobs.findFirst({
+        where: { status: 'queued' },
+        orderBy: { run_at: 'asc' },
+        select: { id: true, run_at: true, platform: true, target_id: true },
+      }),
+    ]);
+
+    return sendOk(reply, {
+      queued,
+      processing,
+      done,
+      failed,
+      nextRunAt: next?.run_at?.toISOString() ?? null,
+      nextJobId: next?.id?.toString() ?? null,
+    });
+  });
 }
+
+const broadcastSchema = z.object({
+  product_id: z.number().int().positive(),
+  target_ids: z.array(z.coerce.bigint().positive()).min(1).max(100),
+  price_override: z.union([z.string(), z.number()]).optional().nullable(),
+  run_at: z.coerce.date().optional(),
+  idempotency_prefix: z.string().trim().min(1).max(120).optional(),
+});
 
 async function createDistributionJob(data: z.infer<typeof jobSchema> & { payload_json: Prisma.InputJsonValue; payload_hash: string }) {
   try {

@@ -13,6 +13,7 @@
 import bcrypt from 'bcrypt';
 import { buildApp } from '../src/app.js';
 import { prisma } from '../src/core/database/index.js';
+import { drainQueue } from '../src/domains/marketing/services/distribution.service.js';
 
 const app = await buildApp();
 
@@ -61,6 +62,21 @@ async function cleanup() {
     });
     await prisma.order_items.deleteMany({ where: { order_id: { in: orderIds } } });
     await prisma.orders.deleteMany({ where: { id: { in: orderIds } } });
+  }
+
+  await prisma.whatsapp_events.deleteMany({ where: { wa_message_id: { startsWith: 'sim-' } } });
+  await prisma.whatsapp_messages.deleteMany({ where: { phone: CUSTOMER_PHONE } });
+
+  const smokeTargets = await prisma.platform_targets.findMany({
+    where: { external_id: { startsWith: 'smoke-' } },
+  });
+  for (const target of smokeTargets) {
+    const jobs = await prisma.distribution_jobs.findMany({ where: { target_id: target.id } });
+    await prisma.distribution_attempts.deleteMany({
+      where: { job_id: { in: jobs.map((job) => job.id) } },
+    });
+    await prisma.distribution_jobs.deleteMany({ where: { target_id: target.id } });
+    await prisma.platform_targets.delete({ where: { id: target.id } });
   }
 
   const agent = await prisma.auth_users.findUnique({ where: { username: AGENT_USERNAME } });
@@ -164,6 +180,47 @@ try {
   );
 
   // ── 2. order → approval ───────────────────────────────────────────────────
+  const simId = `sim-${Date.now()}`;
+  const simulateResponse = await app.inject({
+    method: 'POST',
+    url: '/whatsapp/simulate',
+    headers: admin,
+    payload: {
+      text: `عايزة ${publishBody.data?.code} أسود مقاس 30cm`,
+      chat_jid: '201099998888@s.whatsapp.net',
+      sender_jid: '201099998888@s.whatsapp.net',
+      wa_message_id: simId,
+    },
+  });
+  const simulateBody = simulateResponse.json() as {
+    data?: { result?: { status?: string }; replies?: Array<{ text: string }> };
+  };
+  check(
+    'POST /whatsapp/simulate → order created and one reply sent',
+    simulateResponse.statusCode === 200 &&
+      simulateBody.data?.result?.status === 'created' &&
+      simulateBody.data?.replies?.length === 1,
+    `${simulateBody.data?.result?.status} / replies ${simulateBody.data?.replies?.length}`,
+  );
+
+  const replayResponse = await app.inject({
+    method: 'POST',
+    url: '/whatsapp/simulate',
+    headers: admin,
+    payload: {
+      text: `عايزة ${publishBody.data?.code} أسود مقاس 30cm`,
+      chat_jid: '201099998888@s.whatsapp.net',
+      sender_jid: '201099998888@s.whatsapp.net',
+      wa_message_id: simId,
+    },
+  });
+  const replayBody = replayResponse.json() as { data?: { result?: { status?: string } } };
+  check(
+    'replaying the same WhatsApp message id is ignored (idempotent)',
+    replayBody.data?.result?.status === 'duplicate',
+    replayBody.data?.result?.status ?? '?',
+  );
+
   const intakeResponse = await app.inject({
     method: 'POST',
     url: '/orders/intake',
@@ -351,6 +408,56 @@ try {
     'agent cash is zero after settlement',
     finalBody.data?.agentCash === '0.00',
     finalBody.data?.agentCash ?? '?',
+  );
+
+  // ── 6. group distribution queue ───────────────────────────────────────────
+  const target = await prisma.platform_targets.create({
+    data: {
+      platform: 'wa_group',
+      external_id: `smoke-${Date.now()}@g.us`,
+      name: '[SMOKE] group',
+      active: true,
+    },
+  });
+
+  const broadcastResponse = await app.inject({
+    method: 'POST',
+    url: '/distribution/broadcast',
+    headers: admin,
+    payload: {
+      product_id: product!.id,
+      target_ids: [target.id.toString()],
+      idempotency_prefix: `smoke-${Date.now()}`,
+    },
+  });
+  const broadcastBody = broadcastResponse.json() as {
+    data?: { queued?: number; message?: string };
+  };
+  check(
+    'POST /distribution/broadcast → one job queued with a rendered message',
+    broadcastResponse.statusCode === 201 &&
+      broadcastBody.data?.queued === 1 &&
+      (broadcastBody.data?.message ?? '').includes(publishBody.data?.code ?? ''),
+    `${broadcastResponse.statusCode} / queued ${broadcastBody.data?.queued ?? '?'}`,
+  );
+
+  const processed = await drainQueue(async () => ({ messageId: 'mock-1' }), { max: 5 });
+  check(
+    'distribution worker drains the queue and marks the job done',
+    processed.some((row) => row?.status === 'done'),
+    processed.map((row) => row?.status).join(','),
+  );
+
+  const queueResponse = await app.inject({
+    method: 'GET',
+    url: '/distribution/queue',
+    headers: admin,
+  });
+  const queueBody = queueResponse.json() as { data?: { done?: number; queued?: number } };
+  check(
+    'GET /distribution/queue → job counted as done',
+    queueResponse.statusCode === 200 && (queueBody.data?.done ?? 0) >= 1,
+    `done ${queueBody.data?.done ?? '?'}`,
   );
 } finally {
   await cleanup();
