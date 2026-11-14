@@ -8,11 +8,19 @@ const authMocks = vi.hoisted(() => ({
   getMe: vi.fn(),
 }));
 
+const dbMocks = vi.hoisted(() => ({
+  queryRaw: vi.fn(),
+}));
+
 vi.mock('../src/domains/auth/services/auth.service.js', () => authMocks);
+vi.mock('../src/core/database/index.js', () => ({
+  prisma: { $queryRaw: dbMocks.queryRaw },
+}));
 
 describe('auth and authorization enforcement', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    dbMocks.queryRaw.mockResolvedValue([{ '1': 1 }]);
   });
 
   it('keeps health public', async () => {
@@ -22,7 +30,26 @@ describe('auth and authorization enforcement', () => {
     const response = await app.inject({ method: 'GET', url: '/health' });
 
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toMatchObject({ success: true, status: 'ok' });
+    expect(response.json()).toMatchObject({
+      success: true,
+      status: 'ok',
+      service: 'bagaza-backend',
+      database: 'ok',
+    });
+    await app.close();
+  });
+
+  it('reports degraded without leaking details when the database is unreachable', async () => {
+    dbMocks.queryRaw.mockRejectedValue(new Error('connect ECONNREFUSED 127.0.0.1:3306'));
+    const { buildApp } = await import('../src/app.js');
+    const app = await buildApp();
+
+    const response = await app.inject({ method: 'GET', url: '/health' });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json();
+    expect(body).toMatchObject({ success: false, status: 'degraded', database: 'down' });
+    expect(response.body).not.toContain('ECONNREFUSED');
     await app.close();
   });
 

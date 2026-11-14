@@ -156,13 +156,14 @@ export async function verifyAccessToken(token: string): Promise<AuthContext> {
 
   const userId = BigInt(payload.sub);
   const sessionId = BigInt(payload.sid);
-  const session = await findActiveSession(sessionId, userId);
-  if (!session) unauthorized('Invalid access token');
 
+  // Session validity and user status in a single round-trip (per-request latency matters).
   const [user] = await executeAuthSql(() => prisma.$queryRaw<AuthUserRecord[]>`
-    SELECT id, username, email, password_hash, status, failed_login_count, locked_until
-    FROM auth_users
-    WHERE id = ${userId}
+    SELECT u.id, u.username, u.email, u.password_hash, u.status, u.failed_login_count, u.locked_until
+    FROM auth_sessions s
+    JOIN auth_users u ON u.id = s.user_id
+    WHERE s.id = ${sessionId} AND s.user_id = ${userId}
+      AND s.revoked_at IS NULL AND s.expires_at > NOW()
     LIMIT 1
   `);
   if (!user) unauthorized('Invalid access token');
@@ -247,16 +248,6 @@ async function createSession(userId: bigint, userAgent?: string, ipAddress?: str
     if (!id) serviceUnavailable('Auth session storage is unavailable');
     return { id, refreshToken };
   });
-}
-
-async function findActiveSession(sessionId: bigint, userId: bigint) {
-  const [session] = await executeAuthSql(() => prisma.$queryRaw<SessionRecord[]>`
-    SELECT id, user_id, revoked_at, expires_at, refresh_token_hash
-    FROM auth_sessions
-    WHERE id = ${sessionId} AND user_id = ${userId} AND revoked_at IS NULL AND expires_at > NOW()
-    LIMIT 1
-  `);
-  return session;
 }
 
 async function loadUserGrants(userId: bigint, client: Prisma.TransactionClient | typeof prisma = prisma) {

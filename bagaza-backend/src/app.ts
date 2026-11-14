@@ -1,4 +1,5 @@
 import Fastify from 'fastify';
+import { prisma } from './core/database/index.js';
 import { errorHandler } from './core/errors/error-handler.js';
 import {
   registerCors,
@@ -40,12 +41,22 @@ export async function buildApp() {
   await registerSwagger(app);
   app.setErrorHandler(errorHandler);
 
-  app.get('/health', async () => ({
-    success: true,
-    status: 'ok',
-    service: 'bagaza-backend',
-    timestamp: new Date().toISOString(),
-  }));
+  app.get('/health', async () => {
+    let database: 'ok' | 'down' = 'ok';
+    try {
+      await prisma.$queryRaw`SELECT 1`;
+    } catch {
+      database = 'down';
+    }
+
+    return {
+      success: database === 'ok',
+      status: database === 'ok' ? 'ok' : 'degraded',
+      service: 'bagaza-backend',
+      database,
+      timestamp: new Date().toISOString(),
+    };
+  });
 
   await app.register(registerAuthRoutes, { prefix: '/auth' });
 

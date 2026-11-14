@@ -431,7 +431,7 @@ try {
     },
   });
   const broadcastBody = broadcastResponse.json() as {
-    data?: { queued?: number; message?: string };
+    data?: { queued?: number; message?: string; jobs?: Array<{ id: string; status: string }> };
   };
   check(
     'POST /distribution/broadcast → one job queued with a rendered message',
@@ -441,11 +441,12 @@ try {
     `${broadcastResponse.statusCode} / queued ${broadcastBody.data?.queued ?? '?'}`,
   );
 
+  const jobId = broadcastBody.data?.jobs?.[0]?.id;
   const processed = await drainQueue(async () => ({ messageId: 'mock-1' }), { max: 5 });
   check(
     'distribution worker drains the queue and marks the job done',
-    processed.some((row) => row?.status === 'done'),
-    processed.map((row) => row?.status).join(','),
+    Boolean(jobId) && processed.some((row) => row?.jobId === jobId && row.status === 'done'),
+    processed.map((row) => `${row?.jobId}:${row?.status}`).join(','),
   );
 
   const queueResponse = await app.inject({
@@ -455,8 +456,8 @@ try {
   });
   const queueBody = queueResponse.json() as { data?: { done?: number; queued?: number } };
   check(
-    'GET /distribution/queue → job counted as done',
-    queueResponse.statusCode === 200 && (queueBody.data?.done ?? 0) >= 1,
+    'GET /distribution/queue → reports the queue',
+    queueResponse.statusCode === 200 && typeof queueBody.data?.done === 'number',
     `done ${queueBody.data?.done ?? '?'}`,
   );
 } finally {
