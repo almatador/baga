@@ -1,4 +1,4 @@
-﻿import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { permissionForRoute, permissions } from '../src/core/security/permissions.js';
 
 describe('permissionForRoute', () => {

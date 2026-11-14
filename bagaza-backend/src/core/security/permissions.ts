@@ -5,6 +5,7 @@
     update: 'products.update',
     delete: 'products.delete',
     images: 'products.images.manage',
+    publish: 'products.publish',
   },
   categories: {
     read: 'categories.read',
@@ -25,7 +26,13 @@
   orders: {
     read: 'orders.read',
     create: 'orders.create',
+    update: 'orders.update',
     updateStatus: 'orders.update_status',
+    approve: 'orders.approve',
+    cancel: 'orders.cancel',
+    assign: 'orders.assign',
+    supplier: 'orders.supplier',
+    overridePrice: 'orders.override_price',
   },
   reservations: {
     read: 'reservations.read',
@@ -55,6 +62,18 @@
     read: 'distribution.read',
     manage: 'distribution.manage',
   },
+  deliveries: {
+    read: 'deliveries.read',
+    update: 'deliveries.update',
+    manage: 'deliveries.manage',
+  },
+  settlements: {
+    read: 'settlements.read',
+    manage: 'settlements.manage',
+  },
+  finance: {
+    read: 'finance.read',
+  },
   settings: {
     read: 'settings.read',
     manage: 'settings.manage',
@@ -67,20 +86,47 @@
   },
 } as const;
 
-export type Permission = string;
+type PermissionSet = Record<string, string>;
 
-export function permissionForRoute(prefix: string, method: string, routePath: string): Permission | undefined {
+export type Permission =
+  | (typeof permissions)[keyof typeof permissions][keyof (typeof permissions)[keyof typeof permissions]];
+
+/** Flattened list — used by the seeder. */
+export function allPermissionNames(): string[] {
+  const names = new Set<string>();
+  for (const group of Object.values(permissions) as PermissionSet[]) {
+    for (const name of Object.values(group)) names.add(name);
+  }
+  return [...names].sort();
+}
+
+/**
+ * Single source of truth: which permission does (prefix, method, path) require?
+ * Returning `undefined` means "this route is not permitted to anyone" — deny by default.
+ */
+export function permissionForRoute(
+  prefix: string,
+  method: string,
+  routePath: string,
+): string | undefined {
   const verb = method.toUpperCase();
+  const path = routePath.toLowerCase();
 
   if (prefix === '/products') {
-    if (routePath.includes('/images')) {
-      return verb === 'POST' || verb === 'DELETE'
-        ? permissions.products.images
-        : undefined;
+    if (path.includes('/images')) {
+      return verb === 'POST' || verb === 'DELETE' ? permissions.products.images : undefined;
+    }
+    if (path.includes('/publish')) return permissionOnly(verb === 'POST', permissions.products.publish);
+    if (path.includes('/variants')) {
+      if (verb === 'GET') return permissions.products.read;
+      if (verb === 'POST' || verb === 'PATCH' || verb === 'PUT' || verb === 'DELETE') {
+        return permissions.products.update;
+      }
+      return undefined;
     }
     if (verb === 'GET') return permissions.products.read;
     if (verb === 'POST') return permissions.products.create;
-    if (verb === 'PATCH') return permissions.products.update;
+    if (verb === 'PATCH' || verb === 'PUT') return permissions.products.update;
     if (verb === 'DELETE') return permissions.products.delete;
     return undefined;
   }
@@ -89,15 +135,32 @@ export function permissionForRoute(prefix: string, method: string, routePath: st
   if (prefix === '/customers') return crudPermission(verb, permissions.customers);
 
   if (prefix === '/inventory') {
+    if (path.includes('/movements')) {
+      if (verb === 'GET') return permissions.inventory.read;
+      if (verb === 'POST') return permissions.inventory.adjust;
+      return undefined;
+    }
     if (verb === 'GET') return permissions.inventory.read;
-    if (verb === 'PATCH') return permissions.inventory.adjust;
+    if (verb === 'PATCH' || verb === 'PUT' || verb === 'POST') return permissions.inventory.adjust;
     return undefined;
   }
 
   if (prefix === '/orders') {
+    if (path.endsWith('/approve')) return permissionOnly(verb === 'POST', permissions.orders.approve);
+    if (path.endsWith('/cancel')) return permissionOnly(verb === 'POST', permissions.orders.cancel);
+    if (path.endsWith('/assign')) return permissionOnly(verb === 'POST', permissions.orders.assign);
+    if (path.endsWith('/dispatch')) {
+      return permissionOnly(verb === 'POST', permissions.orders.updateStatus);
+    }
+    if (path.includes('supplier-request') || path.includes('supplier-response')) {
+      return permissionOnly(verb === 'POST', permissions.orders.supplier);
+    }
+    if (path.endsWith('/items')) {
+      return verb === 'GET' ? permissions.orders.read : permissions.orders.update;
+    }
     if (verb === 'GET') return permissions.orders.read;
     if (verb === 'POST') return permissions.orders.create;
-    if (verb === 'PATCH') return permissions.orders.updateStatus;
+    if (verb === 'PATCH' || verb === 'PUT') return permissions.orders.update;
     return undefined;
   }
 
@@ -105,10 +168,8 @@ export function permissionForRoute(prefix: string, method: string, routePath: st
 
   if (prefix === '/suppliers') {
     if (verb === 'GET') return permissions.suppliers.read;
-    if (verb === 'POST' && routePath.includes('/payments')) {
-      return permissions.suppliers.paymentsCreate;
-    }
-    if (verb === 'POST' || verb === 'PATCH') return permissions.suppliers.manage;
+    if (verb === 'POST' && path.includes('/payments')) return permissions.suppliers.paymentsCreate;
+    if (verb === 'POST' || verb === 'PATCH' || verb === 'PUT') return permissions.suppliers.manage;
     return undefined;
   }
 
@@ -116,17 +177,14 @@ export function permissionForRoute(prefix: string, method: string, routePath: st
 
   if (prefix === '/conversations') {
     if (verb === 'GET') return permissions.conversations.read;
-    if (verb === 'POST' || verb === 'PUT') return permissions.conversations.write;
+    if (verb === 'POST' || verb === 'PUT' || verb === 'PATCH') return permissions.conversations.write;
     return undefined;
   }
 
   if (prefix === '/whatsapp') {
     if (verb === 'GET') return permissions.whatsapp.read;
-    if (verb === 'POST' && routePath.includes('/messages')) return permissions.whatsapp.send;
-    if (
-      (verb === 'POST' && routePath.includes('/groups')) ||
-      (verb === 'PATCH' && routePath.includes('/groups/'))
-    ) {
+    if (verb === 'POST' && path.includes('/messages')) return permissions.whatsapp.send;
+    if (verb === 'POST' || verb === 'PATCH' || verb === 'PUT' || verb === 'DELETE') {
       return permissions.whatsapp.manage;
     }
     return undefined;
@@ -134,32 +192,55 @@ export function permissionForRoute(prefix: string, method: string, routePath: st
 
   if (prefix === '/distribution') {
     if (verb === 'GET') return permissions.distribution.read;
-    if (verb === 'POST' || verb === 'PATCH') return permissions.distribution.manage;
+    if (verb === 'POST' || verb === 'PATCH' || verb === 'PUT') return permissions.distribution.manage;
     return undefined;
+  }
+
+  // Admin view of deliveries
+  if (prefix === '/deliveries') {
+    if (verb === 'GET') return permissions.deliveries.read;
+    return permissions.deliveries.manage;
+  }
+
+  // Delivery agent portal — same permissions, scoped to the agent on the server
+  if (prefix === '/agent') {
+    if (verb === 'GET') return permissions.deliveries.read;
+    return permissions.deliveries.update;
+  }
+
+  if (prefix === '/settlements') {
+    if (verb === 'GET') return permissions.settlements.read;
+    return permissions.settlements.manage;
+  }
+
+  if (prefix === '/finance') {
+    return verb === 'GET' ? permissions.finance.read : undefined;
   }
 
   if (prefix === '/settings') {
     if (verb === 'GET') return permissions.settings.read;
-    if (verb === 'PUT') return permissions.settings.manage;
+    if (verb === 'PUT' || verb === 'POST' || verb === 'PATCH') return permissions.settings.manage;
     return undefined;
   }
 
-  if (prefix === '/analytics') {
+  if (prefix === '/analytics' || prefix === '/dashboard') {
     return verb === 'GET' ? permissions.analytics.read : undefined;
   }
 
   return undefined;
 }
 
+function permissionOnly(condition: boolean, permission: string): string | undefined {
+  return condition ? permission : undefined;
+}
+
 function crudPermission(
   method: string,
   set: { read: string; create: string; update: string; delete?: string },
-): Permission | undefined {
+): string | undefined {
   if (method === 'GET') return set.read;
   if (method === 'POST') return set.create;
   if (method === 'PATCH' || method === 'PUT') return set.update;
   if (method === 'DELETE') return set.delete;
   return undefined;
 }
-
-

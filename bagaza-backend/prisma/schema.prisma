@@ -231,6 +231,11 @@ model invoices {
   issued_at      DateTime @default(now()) @db.Timestamp(0)
   orders         orders   @relation(fields: [order_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "invoices_ibfk_1")
 
+  // additive commerce fields
+  paid_amount    Decimal  @default(0) @db.Decimal(10, 2)
+  due_date       DateTime? @db.DateTime(0)
+  payment_method String?  @db.VarChar(20)
+
   @@index([order_id], map: "order_id")
 }
 
@@ -271,6 +276,33 @@ model orders {
   customers   customers  @relation(fields: [customer_id], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "orders_ibfk_1")
   products    products   @relation(fields: [product_id], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "orders_ibfk_2")
 
+  // ── commerce core (added 2026-11, additive & nullable for legacy compatibility) ──
+  order_number        String?      @unique @db.VarChar(20)
+  source              String       @default("manual") @db.VarChar(20)
+  group_id            Int?
+  payment_status      String       @default("unpaid") @db.VarChar(30)
+  payment_method      String       @default("cod") @db.VarChar(20)
+  supplier_status     String       @default("not_required") @db.VarChar(30)
+  subtotal            Decimal?     @db.Decimal(10, 2)
+  shipping_fee        Decimal      @default(0) @db.Decimal(10, 2)
+  discount            Decimal      @default(0) @db.Decimal(10, 2)
+  cost_total          Decimal      @default(0) @db.Decimal(10, 2)
+  address_snapshot    Json?
+  approved_by         BigInt?
+  approved_at         DateTime?    @db.DateTime(0)
+  legacy_reservation_id Int?       @unique
+  updated_at          DateTime     @default(now()) @updatedAt @db.DateTime(0)
+
+  whatsapp_groups       whatsapp_groups?        @relation(fields: [group_id], references: [id], onUpdate: NoAction, map: "fk_orders_group")
+  order_items           order_items[]
+  status_history        order_status_history[]
+  supplier_confirmations supplier_confirmations[]
+  deliveries            deliveries?
+
+  @@index([status], map: "idx_orders_status")
+  @@index([payment_status], map: "idx_orders_payment_status")
+  @@index([supplier_status], map: "idx_orders_supplier_status")
+  @@index([created_at], map: "idx_orders_created_at")
   @@index([customer_id], map: "customer_id")
   @@index([product_id], map: "product_id")
 }
@@ -349,6 +381,17 @@ model products {
   reservations       reservations[]
   supplier_orders    supplier_orders[]
   supplier_products  supplier_products[]
+  variants           product_variants[]
+
+  // commerce core fields (added 2026-11)
+  code                    String?  @unique @db.VarChar(64)
+  brand                   String?  @db.VarChar(100)
+  material                String?  @db.VarChar(100)
+  weight                  Decimal? @db.Decimal(8, 2)
+  promotional_price       Decimal? @db.Decimal(10, 2)
+  availability_mode       String   @default("stock") @db.VarChar(20)
+  status                  String   @default("active") @db.VarChar(20)
+  republish_interval_hours Int?
 
   @@index([category_id], map: "fk_category")
   @@index([created_at], map: "idx_products_created_at")
@@ -483,6 +526,7 @@ model suppliers {
   supplier_orders   supplier_orders[]
   supplier_payments supplier_payments[]
   supplier_products supplier_products[]
+  confirmations     supplier_confirmations[]
 }
 
 model whatsapp_archive {
@@ -502,6 +546,8 @@ model whatsapp_groups {
   group_name String?   @db.VarChar(255)
   is_active  Boolean?  @default(true)
   created_at DateTime? @default(now()) @db.Timestamp(0)
+
+  orders orders[]
 }
 
 model whatsapp_messages {
@@ -667,3 +713,312 @@ enum supplier_orders_payment_status {
   partial
   paid
 }
+
+// ════════════════════════════════════════════════════════════════════════════
+// AUTH & RBAC
+// These tables were previously only documented (docs/auth-schema.proposed.prisma)
+// and were NOT present in the database, which made /auth/login return 503.
+// ════════════════════════════════════════════════════════════════════════════
+
+model auth_users {
+  id                 BigInt           @id @default(autoincrement())
+  username           String           @unique @db.VarChar(100)
+  email              String?          @unique @db.VarChar(255)
+  password_hash      String           @db.VarChar(255)
+  status             auth_user_status @default(active)
+  failed_login_count Int              @default(0)
+  locked_until       DateTime?        @db.DateTime(0)
+  last_login_at      DateTime?        @db.DateTime(0)
+  created_at         DateTime         @default(now()) @db.DateTime(0)
+  updated_at         DateTime         @default(now()) @db.DateTime(0)
+  sessions           auth_sessions[]
+  user_roles         auth_user_roles[]
+  delivery_profile   delivery_agents?
+
+  @@index([status], map: "idx_auth_users_status")
+  @@index([locked_until], map: "idx_auth_users_locked_until")
+}
+
+model auth_roles {
+  id               BigInt                  @id @default(autoincrement())
+  name             String                  @unique @db.VarChar(100)
+  description      String?                 @db.VarChar(255)
+  created_at       DateTime                @default(now()) @db.DateTime(0)
+  updated_at       DateTime                @default(now()) @db.DateTime(0)
+  user_roles       auth_user_roles[]
+  role_permissions auth_role_permissions[]
+}
+
+model auth_permissions {
+  id               BigInt                  @id @default(autoincrement())
+  name             String                  @unique @db.VarChar(150)
+  description      String?                 @db.VarChar(255)
+  created_at       DateTime                @default(now()) @db.DateTime(0)
+  role_permissions auth_role_permissions[]
+}
+
+model auth_user_roles {
+  user_id BigInt
+  role_id BigInt
+  users   auth_users @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  roles   auth_roles @relation(fields: [role_id], references: [id], onDelete: Cascade)
+
+  @@id([user_id, role_id])
+  @@index([role_id], map: "idx_auth_user_roles_role")
+}
+
+model auth_role_permissions {
+  role_id       BigInt
+  permission_id BigInt
+  roles         auth_roles       @relation(fields: [role_id], references: [id], onDelete: Cascade)
+  permissions   auth_permissions @relation(fields: [permission_id], references: [id], onDelete: Cascade)
+
+  @@id([role_id, permission_id])
+  @@index([permission_id], map: "idx_auth_role_permissions_permission")
+}
+
+model auth_sessions {
+  id                 BigInt     @id @default(autoincrement())
+  user_id            BigInt
+  refresh_token_hash String     @unique @db.Char(64)
+  rotated_to_hash    String?    @db.Char(64)
+  user_agent         String?    @db.VarChar(255)
+  ip_address         String?    @db.VarChar(64)
+  expires_at         DateTime   @db.DateTime(0)
+  revoked_at         DateTime?  @db.DateTime(0)
+  created_at         DateTime   @default(now()) @db.DateTime(0)
+  updated_at         DateTime   @default(now()) @db.DateTime(0)
+  users              auth_users @relation(fields: [user_id], references: [id], onDelete: Cascade)
+
+  @@index([user_id, revoked_at, expires_at], map: "idx_auth_sessions_user_active")
+  @@index([expires_at], map: "idx_auth_sessions_expires_at")
+}
+
+enum auth_user_status {
+  active
+  disabled
+  locked
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// COMMERCE CORE — variants, order lines, stock ledger, supplier confirmation
+// ════════════════════════════════════════════════════════════════════════════
+
+model product_variants {
+  id           Int      @id @default(autoincrement())
+  product_id   Int
+  sku          String   @unique @db.VarChar(64)
+  color        String   @db.VarChar(50)
+  size         String   @default("") @db.VarChar(50)
+  stock_qty    Int      @default(0)
+  reserved_qty Int      @default(0)
+  supplier_qty Int      @default(0)
+  buy_price    Decimal? @db.Decimal(10, 2)
+  sell_price   Decimal? @db.Decimal(10, 2)
+  is_active    Boolean  @default(true)
+  created_at   DateTime @default(now()) @db.DateTime(0)
+  updated_at   DateTime @default(now()) @updatedAt @db.DateTime(0)
+
+  products        products          @relation(fields: [product_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_variants_product")
+  order_items     order_items[]
+  stock_movements stock_movements[]
+
+  @@unique([product_id, color, size], map: "uniq_variant_color_size")
+  @@index([product_id], map: "idx_variants_product")
+}
+
+model order_items {
+  id         Int     @id @default(autoincrement())
+  order_id   Int
+  variant_id Int
+  quantity   Int
+  unit_price Decimal @db.Decimal(10, 2)
+  unit_cost  Decimal @db.Decimal(10, 2)
+  discount   Decimal @default(0) @db.Decimal(10, 2)
+
+  orders           orders           @relation(fields: [order_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_order_items_order")
+  product_variants product_variants @relation(fields: [variant_id], references: [id], onUpdate: NoAction, map: "fk_order_items_variant")
+
+  @@index([order_id], map: "idx_order_items_order")
+  @@index([variant_id], map: "idx_order_items_variant")
+}
+
+model order_status_history {
+  id         BigInt   @id @default(autoincrement())
+  order_id   Int
+  field      String   @db.VarChar(30)
+  from_value String?  @db.VarChar(40)
+  to_value   String   @db.VarChar(40)
+  actor_type String   @db.VarChar(20)
+  actor_id   BigInt?
+  reason     String?  @db.Text
+  created_at DateTime @default(now()) @db.DateTime(0)
+
+  orders orders @relation(fields: [order_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_history_order")
+
+  @@index([order_id, created_at], map: "idx_history_order")
+}
+
+model supplier_confirmations {
+  id              Int       @id @default(autoincrement())
+  order_id        Int
+  supplier_id     BigInt
+  channel         String    @default("whatsapp") @db.VarChar(20)
+  requested_at    DateTime  @default(now()) @db.DateTime(0)
+  responded_at    DateTime? @db.DateTime(0)
+  response        String?   @db.VarChar(30)
+  confirmed_price Decimal?  @db.Decimal(10, 2)
+  confirmed_qty   Int?
+  raw_reply       String?   @db.Text
+  token           String    @unique @db.VarChar(64)
+
+  orders    orders    @relation(fields: [order_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_confirmation_order")
+  suppliers suppliers @relation(fields: [supplier_id], references: [id], onUpdate: NoAction, map: "fk_confirmation_supplier")
+
+  @@index([order_id], map: "idx_confirmation_order")
+  @@index([supplier_id], map: "idx_confirmation_supplier")
+}
+
+enum stock_movement_type {
+  purchase
+  sale
+  reserve
+  release
+  return_in
+  damage
+  adjust
+}
+
+model stock_movements {
+  id         BigInt              @id @default(autoincrement())
+  variant_id Int
+  movement   stock_movement_type
+  quantity   Int
+  qty_before Int
+  qty_after  Int
+  ref_type   String?             @db.VarChar(30)
+  ref_id     BigInt?
+  actor_type String              @db.VarChar(20)
+  actor_id   BigInt?
+  note       String?             @db.Text
+  created_at DateTime            @default(now()) @db.DateTime(0)
+
+  product_variants product_variants @relation(fields: [variant_id], references: [id], onUpdate: NoAction, map: "fk_movement_variant")
+
+  @@index([variant_id, created_at], map: "idx_movement_variant")
+  @@index([ref_type, ref_id], map: "idx_movement_ref")
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// DELIVERY
+// ════════════════════════════════════════════════════════════════════════════
+
+enum deliveries_status {
+  assigned
+  picked_up
+  out_for_delivery
+  delivered
+  failed
+  rescheduled
+}
+
+model delivery_agents {
+  user_id        BigInt   @id
+  phone          String   @db.VarChar(20)
+  zone           String?  @db.VarChar(100)
+  is_active      Boolean  @default(true)
+  daily_capacity Int      @default(10)
+  created_at     DateTime @default(now()) @db.DateTime(0)
+
+  users       auth_users        @relation(fields: [user_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_agent_user")
+  deliveries  deliveries[]
+  settlements cash_settlements[]
+}
+
+model deliveries {
+  id               Int               @id @default(autoincrement())
+  order_id         Int               @unique
+  agent_id         BigInt
+  status           deliveries_status @default(assigned)
+  assigned_at      DateTime          @default(now()) @db.DateTime(0)
+  delivered_at     DateTime?         @db.DateTime(0)
+  collected_amount Decimal?          @db.Decimal(10, 2)
+  failure_reason   String?           @db.VarChar(255)
+  proof_url        String?           @db.VarChar(500)
+  updated_at       DateTime          @default(now()) @updatedAt @db.DateTime(0)
+
+  orders          orders          @relation(fields: [order_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_delivery_order")
+  delivery_agents delivery_agents @relation(fields: [agent_id], references: [user_id], onUpdate: NoAction, map: "fk_delivery_agent")
+
+  @@index([agent_id, status], map: "idx_delivery_agent_status")
+}
+
+model cash_settlements {
+  id         Int      @id @default(autoincrement())
+  agent_id   BigInt
+  amount     Decimal  @db.Decimal(10, 2)
+  method     String   @default("cash") @db.VarChar(30)
+  settled_at DateTime @default(now()) @db.DateTime(0)
+  note       String?  @db.Text
+
+  delivery_agents delivery_agents @relation(fields: [agent_id], references: [user_id], onUpdate: NoAction, map: "fk_settlement_agent")
+
+  @@index([agent_id, settled_at], map: "idx_settlement_agent")
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// FINANCE — single source of truth for balances
+// ════════════════════════════════════════════════════════════════════════════
+
+model ledger_entries {
+  id         BigInt   @id @default(autoincrement())
+  account    String   @db.VarChar(50)
+  debit      Decimal  @default(0) @db.Decimal(10, 2)
+  credit     Decimal  @default(0) @db.Decimal(10, 2)
+  ref_type   String   @db.VarChar(30)
+  ref_id     BigInt
+  note       String?  @db.Text
+  created_at DateTime @default(now()) @db.DateTime(0)
+
+  @@index([account], map: "idx_ledger_account")
+  @@index([ref_type, ref_id], map: "idx_ledger_ref")
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// WHATSAPP ENGINE — sessions + inbound event idempotency
+// ════════════════════════════════════════════════════════════════════════════
+
+enum whatsapp_session_status {
+  disconnected
+  connecting
+  connected
+  logged_out
+  error
+}
+
+model whatsapp_sessions {
+  id                Int                     @id @default(autoincrement())
+  label             String                  @db.VarChar(100)
+  phone_number      String?                 @unique @db.VarChar(30)
+  status            whatsapp_session_status @default(disconnected)
+  creds_encrypted   String?                 @db.Text
+  last_connected_at DateTime?               @db.DateTime(0)
+  last_error        String?                 @db.Text
+  created_at        DateTime                @default(now()) @db.DateTime(0)
+  updated_at        DateTime                @default(now()) @updatedAt @db.DateTime(0)
+}
+
+model whatsapp_events {
+  id            BigInt    @id @default(autoincrement())
+  wa_message_id String    @unique @db.VarChar(120)
+  direction     String    @db.VarChar(10)
+  chat_jid      String?   @db.VarChar(100)
+  sender_jid    String?   @db.VarChar(100)
+  payload       Json?
+  processed_at  DateTime? @db.DateTime(0)
+  error         String?   @db.Text
+  created_at    DateTime  @default(now()) @db.DateTime(0)
+
+  @@index([created_at], map: "idx_wa_events_created")
+}
+

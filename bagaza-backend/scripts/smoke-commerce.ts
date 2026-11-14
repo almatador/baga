@@ -1,0 +1,332 @@
+/**
+ * End-to-end vertical slice against the REAL database.
+ *
+ * Proves the whole money path works: product → variant → order → supplier-free
+ * approval → stock reservation → dispatch → delivery with COD collection →
+ * ledger postings → agent settlement.
+ *
+ * Every record it creates is tagged and removed in `finally`, so the database is
+ * left exactly as it was found.
+ *
+ * Usage: npx tsx scripts/smoke-commerce.ts <admin-password>
+ */
+import bcrypt from 'bcrypt';
+import { buildApp } from '../src/app.js';
+import { prisma } from '../src/core/database/index.js';
+
+const app = await buildApp();
+
+const password = process.argv[2];
+if (!password) {
+  console.error('Usage: npx tsx scripts/smoke-commerce.ts <admin-password>');
+  process.exit(1);
+}
+
+const AGENT_USERNAME = 'smoke_agent';
+const CUSTOMER_PHONE = '+201099998888';
+const results: Array<[string, boolean, string]> = [];
+
+function check(label: string, ok: boolean, detail = '') {
+  results.push([label, ok, detail]);
+}
+
+async function login(login: string, pass: string) {
+  const response = await app.inject({
+    method: 'POST',
+    url: '/auth/login',
+    payload: { login, password: pass },
+  });
+  const body = response.json() as { data?: { accessToken?: string } };
+  if (response.statusCode !== 200 || !body.data?.accessToken) {
+    throw new Error(`Login failed for ${login}: ${response.statusCode} ${response.body}`);
+  }
+  return { authorization: `Bearer ${body.data.accessToken}` };
+}
+
+async function cleanup() {
+  // Scope is deliberately narrow: only records owned by this smoke run.
+  const customers = await prisma.customers.findMany({ where: { phone: CUSTOMER_PHONE } });
+  const customerIds = customers.map((customer) => customer.id);
+
+  const orders = customerIds.length
+    ? await prisma.orders.findMany({ where: { customer_id: { in: customerIds } }, select: { id: true } })
+    : [];
+  const orderIds = orders.map((order) => order.id);
+
+  if (orderIds.length) {
+    await prisma.order_status_history.deleteMany({ where: { order_id: { in: orderIds } } });
+    await prisma.deliveries.deleteMany({ where: { order_id: { in: orderIds } } });
+    await prisma.ledger_entries.deleteMany({
+      where: { ref_type: 'order', ref_id: { in: orderIds.map((id) => BigInt(id)) } },
+    });
+    await prisma.order_items.deleteMany({ where: { order_id: { in: orderIds } } });
+    await prisma.orders.deleteMany({ where: { id: { in: orderIds } } });
+  }
+
+  const agent = await prisma.auth_users.findUnique({ where: { username: AGENT_USERNAME } });
+  if (agent) {
+    const settlements = await prisma.cash_settlements.findMany({ where: { agent_id: agent.id } });
+    await prisma.ledger_entries.deleteMany({
+      where: {
+        ref_type: 'settlement',
+        ref_id: { in: settlements.map((row) => BigInt(row.id)) },
+      },
+    });
+    await prisma.cash_settlements.deleteMany({ where: { agent_id: agent.id } });
+    await prisma.deliveries.deleteMany({ where: { agent_id: agent.id } });
+    await prisma.delivery_agents.deleteMany({ where: { user_id: agent.id } });
+    await prisma.auth_user_roles.deleteMany({ where: { user_id: agent.id } });
+    await prisma.auth_sessions.deleteMany({ where: { user_id: agent.id } });
+    await prisma.auth_users.delete({ where: { id: agent.id } });
+  }
+
+  for (const customer of customers) {
+    await prisma.ledger_entries.deleteMany({
+      where: { account: `receivable:customer:${customer.id}` },
+    });
+    await prisma.customers.delete({ where: { id: customer.id } });
+  }
+  const products = await prisma.products.findMany({ where: { name: { startsWith: '[SMOKE]' } } });
+  for (const product of products) {
+    const variants = await prisma.product_variants.findMany({ where: { product_id: product.id } });
+    await prisma.stock_movements.deleteMany({
+      where: { variant_id: { in: variants.map((variant) => variant.id) } },
+    });
+    await prisma.product_variants.deleteMany({ where: { product_id: product.id } });
+    await prisma.product_images.deleteMany({ where: { product_id: product.id } });
+    await prisma.products.delete({ where: { id: product.id } });
+  }
+}
+
+await cleanup();
+
+try {
+  const admin = await login('admin', password);
+
+  // ── 0. new dashboards are reachable ───────────────────────────────────────
+  for (const url of [
+    '/dashboard/summary',
+    '/finance/balances',
+    '/finance/ledger',
+    '/settlements',
+    '/settlements/outstanding',
+    '/deliveries',
+    '/deliveries/agents',
+    '/inventory/variants',
+  ]) {
+    const response = await app.inject({ method: 'GET', url, headers: admin });
+    check(`GET ${url} → 200`, response.statusCode === 200, String(response.statusCode));
+  }
+
+  // ── 1. product + variant ──────────────────────────────────────────────────
+  const productResponse = await app.inject({
+    method: 'POST',
+    url: '/products',
+    headers: admin,
+    payload: {
+      name: '[SMOKE] حقيبة اختبار',
+      buy_price: 100,
+      sell_price: 250,
+      size: '30cm',
+      description: 'Temporary record created by smoke-commerce.ts',
+    },
+  });
+  const product = (productResponse.json() as { data?: { id: number } }).data;
+  check('POST /products → 201', productResponse.statusCode === 201 && Boolean(product?.id));
+
+  const variantResponse = await app.inject({
+    method: 'POST',
+    url: `/products/${product!.id}/variants`,
+    headers: admin,
+    payload: { color: 'أسود', size: '30cm', stock_qty: 5 },
+  });
+  const variant = (variantResponse.json() as { data?: { id: number; sku: string } }).data;
+  check(
+    'POST /products/:id/variants → 201 with generated SKU',
+    variantResponse.statusCode === 201 && Boolean(variant?.sku),
+    variant?.sku ?? '',
+  );
+
+  const publishResponse = await app.inject({
+    method: 'POST',
+    url: `/products/${product!.id}/publish`,
+    headers: admin,
+    payload: { dry_run: true },
+  });
+  const publishBody = publishResponse.json() as { data?: { code?: string; message?: string } };
+  check(
+    'POST /products/:id/publish → message contains a product code',
+    publishResponse.statusCode === 200 &&
+      Boolean(publishBody.data?.code) &&
+      (publishBody.data?.message ?? '').includes(publishBody.data!.code!),
+  );
+
+  // ── 2. order → approval ───────────────────────────────────────────────────
+  const orderResponse = await app.inject({
+    method: 'POST',
+    url: '/orders',
+    headers: admin,
+    payload: {
+      customer: { phone: '01099998888', name: '[SMOKE] عميل' },
+      items: [{ variant_id: variant!.id, quantity: 2 }],
+    },
+  });
+  const order = (orderResponse.json() as { data?: { id: number; status: string; total_price: string } })
+    .data;
+  check(
+    'POST /orders → awaiting_admin with correct total',
+    orderResponse.statusCode === 201 &&
+      order?.status === 'awaiting_admin' &&
+      Number(order?.total_price) === 500,
+    `${order?.status ?? '?'} / ${order?.total_price ?? '?'}`,
+  );
+
+  const approveResponse = await app.inject({
+    method: 'POST',
+    url: `/orders/${order!.id}/approve`,
+    headers: admin,
+    payload: {},
+  });
+  check('POST /orders/:id/approve → confirmed', approveResponse.statusCode === 200);
+
+  if (approveResponse.statusCode !== 200) {
+    console.log(approveResponse.body);
+  }
+
+  const reservedVariant = await prisma.product_variants.findUniqueOrThrow({
+    where: { id: variant!.id },
+  });
+  check(
+    'approval reserved 2 units without touching stock_qty',
+    reservedVariant.reserved_qty === 2 && reservedVariant.stock_qty === 5,
+    `stock=${reservedVariant.stock_qty} reserved=${reservedVariant.reserved_qty}`,
+  );
+
+  const balances = await app.inject({ method: 'GET', url: '/finance/balances', headers: admin });
+  const balanceBody = balances.json() as { data?: { receivables?: string } };
+  check(
+    'ledger receivable = 500.00 after approval',
+    balanceBody.data?.receivables === '500.00',
+    balanceBody.data?.receivables ?? '?',
+  );
+
+  // ── 3. fulfilment ─────────────────────────────────────────────────────────
+  for (const status of ['preparing', 'ready']) {
+    const response = await app.inject({
+      method: 'PATCH',
+      url: `/orders/${order!.id}`,
+      headers: admin,
+      payload: { status },
+    });
+    check(`PATCH /orders/:id → ${status}`, response.statusCode === 200, String(response.statusCode));
+  }
+
+  // ── 4. delivery agent ─────────────────────────────────────────────────────
+  const agentPassword = 'smoke-agent-pass-123';
+  const agentRole = await prisma.auth_roles.findUniqueOrThrow({ where: { name: 'delivery_agent' } });
+  const agentUser = await prisma.auth_users.create({
+    data: {
+      username: AGENT_USERNAME,
+      password_hash: await bcrypt.hash(agentPassword, 10),
+      status: 'active',
+      user_roles: { create: { role_id: agentRole.id } },
+    },
+  });
+  await prisma.delivery_agents.create({
+    data: { user_id: agentUser.id, phone: '+201000000001', zone: 'القاهرة', is_active: true },
+  });
+
+  const assignResponse = await app.inject({
+    method: 'POST',
+    url: `/orders/${order!.id}/assign`,
+    headers: admin,
+    payload: { agent_id: agentUser.id.toString() },
+  });
+  check('POST /orders/:id/assign → 200', assignResponse.statusCode === 200);
+
+  const dispatchResponse = await app.inject({
+    method: 'POST',
+    url: `/orders/${order!.id}/dispatch`,
+    headers: admin,
+  });
+  check('POST /orders/:id/dispatch → out_for_delivery', dispatchResponse.statusCode === 200);
+
+  const agent = await login(AGENT_USERNAME, agentPassword);
+  const agentOrdersResponse = await app.inject({
+    method: 'GET',
+    url: '/agent/orders',
+    headers: agent,
+  });
+  check('GET /agent/orders → 200', agentOrdersResponse.statusCode === 200);
+
+  const agentForbidden = await app.inject({
+    method: 'GET',
+    url: '/finance/balances',
+    headers: agent,
+  });
+  check('agent cannot read finance → 403', agentForbidden.statusCode === 403, String(agentForbidden.statusCode));
+
+  const deliveredResponse = await app.inject({
+    method: 'POST',
+    url: `/agent/orders/${order!.id}/delivered`,
+    headers: agent,
+    payload: { collected_amount: '500' },
+  });
+  check('POST /agent/orders/:id/delivered → 200', deliveredResponse.statusCode === 200);
+
+  const deliveredVariant = await prisma.product_variants.findUniqueOrThrow({
+    where: { id: variant!.id },
+  });
+  check(
+    'delivery converted the reservation into a sale',
+    deliveredVariant.stock_qty === 3 && deliveredVariant.reserved_qty === 0,
+    `stock=${deliveredVariant.stock_qty} reserved=${deliveredVariant.reserved_qty}`,
+  );
+
+  const afterDelivery = await app.inject({ method: 'GET', url: '/finance/balances', headers: admin });
+  const afterBody = afterDelivery.json() as { data?: { receivables?: string; agentCash?: string } };
+  check(
+    'receivable cleared and agent holds 500.00',
+    afterBody.data?.receivables === '0.00' && afterBody.data?.agentCash === '500.00',
+    `${afterBody.data?.receivables} / ${afterBody.data?.agentCash}`,
+  );
+
+  // ── 5. settlement ─────────────────────────────────────────────────────────
+  const overSettle = await app.inject({
+    method: 'POST',
+    url: '/settlements',
+    headers: admin,
+    payload: { agent_id: agentUser.id.toString(), amount: '600' },
+  });
+  check('over-settlement is rejected → 409', overSettle.statusCode === 409, String(overSettle.statusCode));
+
+  const settleResponse = await app.inject({
+    method: 'POST',
+    url: '/settlements',
+    headers: admin,
+    payload: { agent_id: agentUser.id.toString(), amount: '500', note: 'smoke test' },
+  });
+  check('POST /settlements → 201', settleResponse.statusCode === 201, String(settleResponse.statusCode));
+
+  const finalBalances = await app.inject({ method: 'GET', url: '/finance/balances', headers: admin });
+  const finalBody = finalBalances.json() as {
+    data?: { receivables?: string; agentCash?: string; other?: string };
+  };
+  check(
+    'agent cash is zero after settlement',
+    finalBody.data?.agentCash === '0.00',
+    finalBody.data?.agentCash ?? '?',
+  );
+} finally {
+  await cleanup();
+  await app.close();
+  await prisma.$disconnect();
+}
+
+let failed = 0;
+for (const [label, ok, detail] of results) {
+  if (!ok) failed += 1;
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${detail ? ` (${detail})` : ''}`);
+}
+console.log(failed === 0 ? '\nVertical slice passed.' : `\n${failed} check(s) failed.`);
+process.exit(failed === 0 ? 0 : 1);

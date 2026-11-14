@@ -12,7 +12,7 @@ const { prisma } = vi.hoisted(() => ({
   },
 }));
 
-vi.mock('../dist/core/database/index.js', () => ({ prisma }));
+vi.mock('../src/core/database/index.js', () => ({ prisma }));
 
 describe('auth service hardening', () => {
   beforeEach(() => {
@@ -21,7 +21,7 @@ describe('auth service hardening', () => {
   });
 
   it('rejects signed JWTs with malformed numeric identifiers without querying the database', async () => {
-    const { verifyAccessToken } = await import('../dist/domains/auth/services/auth.service.js');
+    const { verifyAccessToken } = await import('../src/domains/auth/services/auth.service.js');
     const token = jwt.sign(
       { type: 'access', sub: 'not-a-number', sid: '1' },
       process.env.JWT_SECRET!,
@@ -36,7 +36,7 @@ describe('auth service hardening', () => {
   });
 
   it('rejects expired JWTs without leaking verification details', async () => {
-    const { verifyAccessToken } = await import('../dist/domains/auth/services/auth.service.js');
+    const { verifyAccessToken } = await import('../src/domains/auth/services/auth.service.js');
     const token = jwt.sign(
       { type: 'access', sub: '1', sid: '1' },
       process.env.JWT_SECRET!,
@@ -51,7 +51,7 @@ describe('auth service hardening', () => {
   });
 
   it('does not create a rotated refresh session when revocation update affects no rows', async () => {
-    const { refreshSession } = await import('../dist/domains/auth/services/auth.service.js');
+    const { refreshSession } = await import('../src/domains/auth/services/auth.service.js');
     const future = new Date(Date.now() + 60_000);
     prisma.$queryRaw
       .mockResolvedValueOnce([{ id: 1n, user_id: 2n, revoked_at: null, expires_at: future, refresh_token_hash: 'hash' }])

@@ -18,6 +18,9 @@
     "prisma:migrate": "prisma migrate dev",
     "prisma:deploy": "prisma migrate deploy",
     "prisma:studio": "prisma studio",
+    "db:seed": "tsx prisma/seed.ts",
+    "smoke:auth": "tsx scripts/smoke-auth.ts",
+    "smoke:commerce": "tsx scripts/smoke-commerce.ts",
     "prepare": "husky"
   },
   "keywords": [],

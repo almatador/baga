@@ -1,130 +1,147 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { prisma } from '../../../core/database/index.js';
-import { badRequest, conflict, idParamSchema, notFound, pageArgs, paginationSchema, sendOk } from '../../../core/http/route-utils.js';
+import { idParamSchema, paginationSchema, sendOk, conflict } from '../../../core/http/route-utils.js';
+import type { Actor } from '../services/orders.service.js';
+import {
+  advanceStatus,
+  approveOrder,
+  assignAgent,
+  cancelOrder,
+  createOrder,
+  getOrder,
+  listOrders,
+  markPickedUp,
+  recordSupplierResponse,
+  requestSupplierConfirmation,
+} from '../services/orders.service.js';
+import { ORDER_STATUS, PAYMENT_METHOD, ORDER_SOURCE, SUPPLIER_STATUS } from '../constants/order-state.js';
 
-const orderCreateSchema = z.object({
-  customer_id: z.number().int().positive(),
-  product_id: z.number().int().positive(),
-  quantity: z.number().int().positive(),
+const actorOf = (request: FastifyRequest): Actor => ({
+  type: 'admin',
+  id: request.auth?.userId ?? null,
 });
 
-const orderUpdateSchema = z.object({
-  status: z.enum(['pending', 'confirmed', 'cancelled', 'completed']).optional(),
+const createSchema = z
+  .object({
+    customer: z.object({
+      id: z.number().int().positive().optional(),
+      phone: z.string().trim().min(5).max(30).optional(),
+      name: z.string().trim().min(1).max(100).optional(),
+    }),
+    source: z.enum(ORDER_SOURCE).default('manual'),
+    group_id: z.number().int().positive().optional().nullable(),
+    payment_method: z.enum(PAYMENT_METHOD).default('cod'),
+    shipping_fee: z.union([z.string(), z.number()]).optional().nullable(),
+    discount: z.union([z.string(), z.number()]).optional().nullable(),
+    address: z.string().trim().max(500).optional().nullable(),
+    note: z.string().trim().max(1000).optional().nullable(),
+    items: z
+      .array(
+        z.object({
+          variant_id: z.number().int().positive(),
+          quantity: z.number().int().positive().max(999),
+          unit_price: z.union([z.string(), z.number()]).optional().nullable(),
+        }),
+      )
+      .min(1)
+      .max(20),
+  })
+  .refine((value) => value.customer.id !== undefined || Boolean(value.customer.phone), {
+    message: 'customer.id or customer.phone is required',
+    path: ['customer'],
+  });
+
+const listQuerySchema = paginationSchema.extend({
+  status: z.enum(ORDER_STATUS).optional(),
+  payment_status: z.string().trim().max(30).optional(),
+  supplier_status: z.enum(SUPPLIER_STATUS).optional(),
+});
+
+const advanceSchema = z.object({
+  status: z.enum(ORDER_STATUS),
+  reason: z.string().trim().max(500).optional(),
+});
+
+const cancelSchema = z.object({
+  reason: z.string().trim().min(3).max(500),
+});
+
+const assignSchema = z.object({
+  agent_id: z.coerce.bigint().positive(),
+});
+
+const supplierResponseSchema = z.object({
+  response: z.enum(['available', 'available_low_qty', 'unavailable', 'price_changed', 'timeout']),
+  confirmed_price: z.union([z.string(), z.number()]).optional().nullable(),
+  confirmed_qty: z.number().int().positive().optional().nullable(),
+  raw_reply: z.string().trim().max(2000).optional().nullable(),
+});
+
+const approveSchema = z.object({
+  mark_prepaid_as_paid: z.boolean().optional(),
 });
 
 export async function registerOrdersRoutes(app: FastifyInstance) {
   app.get('/', async (request, reply) => {
-    const query = paginationSchema.parse(request.query);
-    const [items, total] = await prisma.$transaction([
-      prisma.orders.findMany({
-        include: { customers: true, products: true, invoices: true },
-        orderBy: { id: query.sortDir },
-        ...pageArgs(query.page, query.limit),
-      }),
-      prisma.orders.count(),
-    ]);
-    return sendOk(reply, { items, total, page: query.page, limit: query.limit });
+    const query = listQuerySchema.parse(request.query);
+    const result = await listOrders(query);
+    return sendOk(reply, result);
   });
 
   app.get('/:id', async (request, reply) => {
     const { id } = idParamSchema.parse(request.params);
-    const order = await prisma.orders.findUnique({
-      where: { id },
-      include: { customers: true, products: true, invoices: true },
-    });
-    if (!order) notFound('Order not found');
-    return sendOk(reply, order);
+    return sendOk(reply, await getOrder(id));
   });
 
   app.post('/', async (request, reply) => {
-    const body = orderCreateSchema.parse(request.body);
-    const order = await prisma.$transaction(async (tx) => {
-      const [customer, product] = await Promise.all([
-        tx.customers.findUnique({ where: { id: body.customer_id }, select: { id: true } }),
-        tx.products.findUnique({
-          where: { id: body.product_id },
-          select: { id: true, sell_price: true, quantity: true },
-        }),
-      ]);
-      if (!customer) badRequest('Customer does not exist');
-      if (!product) badRequest('Product does not exist');
-      if ((product.quantity ?? 0) < body.quantity) badRequest('Insufficient product quantity');
-
-      const stockUpdate = await tx.products.updateMany({
-        where: { id: body.product_id, quantity: { gte: body.quantity } },
-        data: { quantity: { decrement: body.quantity }, updated_at: new Date() },
-      });
-      if (stockUpdate.count !== 1) badRequest('Insufficient product quantity');
-
-      return tx.orders.create({
-        data: {
-          customer_id: body.customer_id,
-          product_id: body.product_id,
-          quantity: body.quantity,
-          total_price: Number(product.sell_price) * body.quantity,
-          status: 'pending',
-        },
-        include: { customers: true, products: true },
-      });
-    });
-    return sendOk(reply, order, 201);
+    const body = createSchema.parse(request.body);
+    const result = await createOrder(body, actorOf(request));
+    return sendOk(reply, result.order, 201);
   });
 
   app.patch('/:id', async (request, reply) => {
     const { id } = idParamSchema.parse(request.params);
-    const body = orderUpdateSchema.parse(request.body);
+    const body = advanceSchema.parse(request.body);
+    return sendOk(reply, await advanceStatus(id, body.status, actorOf(request), body.reason));
+  });
 
-    const order = await prisma.$transaction(async (tx) => {
-      const existing = await tx.orders.findUnique({
-        where: { id },
-        include: { customers: true, products: true, invoices: true },
-      });
-
-      if (!existing) notFound('Order not found');
-      if (body.status === undefined) return existing;
-
-      const currentStatus = existing.status ?? 'pending';
-
-      if (body.status === currentStatus) return existing;
-
-      const allowedTransitions: Record<string, string[]> = {
-        pending: ['confirmed', 'cancelled'],
-        confirmed: ['completed', 'cancelled'],
-        cancelled: [],
-        completed: [],
-      };
-
-      if (!allowedTransitions[currentStatus]?.includes(body.status)) {
-        conflict(`Cannot change order status from ${currentStatus} to ${body.status}`);
-      }
-
-      const updated = await tx.orders.updateMany({
-        where: { id, status: existing.status },
-        data: { status: body.status },
-      });
-
-      if (updated.count !== 1) {
-        conflict('Order status changed concurrently; reload and try again');
-      }
-
-      if (body.status === 'cancelled') {
-        const restored = await tx.products.updateMany({
-          where: { id: existing.product_id },
-          data: {
-            quantity: { increment: existing.quantity },
-            updated_at: new Date(),
-          },
-        });
-
-        if (restored.count !== 1) {
-          conflict('Could not restore inventory for the cancelled order');
-        }
-      }
-
-      return { ...existing, status: body.status };
+  app.post('/:id/approve', async (request, reply) => {
+    const { id } = idParamSchema.parse(request.params);
+    const body = approveSchema.parse(request.body ?? {});
+    const order = await approveOrder(id, actorOf(request), {
+      markPrepaidAsPaid: body.mark_prepaid_as_paid,
     });
-
     return sendOk(reply, order);
+  });
+
+  app.post('/:id/cancel', async (request, reply) => {
+    const { id } = idParamSchema.parse(request.params);
+    const body = cancelSchema.parse(request.body);
+    return sendOk(reply, await cancelOrder(id, body.reason, actorOf(request)));
+  });
+
+  app.post('/:id/supplier-request', async (request, reply) => {
+    const { id } = idParamSchema.parse(request.params);
+    const result = await requestSupplierConfirmation(id, actorOf(request));
+    return sendOk(reply, result, 201);
+  });
+
+  app.post('/:id/supplier-response', async (request, reply) => {
+    const { id } = idParamSchema.parse(request.params);
+    const body = supplierResponseSchema.parse(request.body);
+    return sendOk(reply, await recordSupplierResponse(id, body, actorOf(request)));
+  });
+
+  app.post('/:id/assign', async (request, reply) => {
+    const { id } = idParamSchema.parse(request.params);
+    const body = assignSchema.parse(request.body);
+    return sendOk(reply, await assignAgent(id, body.agent_id, actorOf(request)));
+  });
+
+  app.post('/:id/dispatch', async (request, reply) => {
+    const { id } = idParamSchema.parse(request.params);
+    const order = await getOrder(id);
+    if (!order.deliveries) conflict('Assign a delivery agent before dispatching this order');
+    return sendOk(reply, await markPickedUp(id, order.deliveries.agent_id, actorOf(request)));
   });
 }

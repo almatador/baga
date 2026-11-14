@@ -1,4 +1,4 @@
-﻿import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { permissionForRoute } from '../src/core/security/permissions.js';
 
 const routes: Array<[string, string, string, string]> = [
@@ -59,6 +59,34 @@ const routes: Array<[string, string, string, string]> = [
   ['whatsapp', '/whatsapp', 'GET', '/settings'],
   ['settings', '/settings', 'GET', '/conversation'],
   ['settings', '/settings', 'PUT', '/conversation/:key'],
+  ['orders', '/orders', 'POST', '/:id/approve'],
+  ['orders', '/orders', 'POST', '/:id/cancel'],
+  ['orders', '/orders', 'POST', '/:id/assign'],
+  ['orders', '/orders', 'POST', '/:id/dispatch'],
+  ['orders', '/orders', 'POST', '/:id/supplier-request'],
+  ['orders', '/orders', 'POST', '/:id/supplier-response'],
+  ['products', '/products', 'GET', '/:id/variants'],
+  ['products', '/products', 'POST', '/:id/variants'],
+  ['products', '/products', 'PATCH', '/:id/variants/:variantId'],
+  ['products', '/products', 'POST', '/:id/publish'],
+  ['inventory', '/inventory', 'GET', '/variants'],
+  ['inventory', '/inventory', 'GET', '/variants/:variantId/movements'],
+  ['inventory', '/inventory', 'POST', '/variants/:variantId/receive'],
+  ['inventory', '/inventory', 'POST', '/variants/:variantId/adjust'],
+  ['deliveries', '/deliveries', 'GET', '/'],
+  ['deliveries', '/deliveries', 'GET', '/agents'],
+  ['deliveries', '/deliveries', 'POST', '/:id/reassign'],
+  ['agent', '/agent', 'GET', '/orders'],
+  ['agent', '/agent', 'GET', '/summary'],
+  ['agent', '/agent', 'POST', '/orders/:id/pickup'],
+  ['agent', '/agent', 'POST', '/orders/:id/delivered'],
+  ['agent', '/agent', 'POST', '/orders/:id/failed'],
+  ['settlements', '/settlements', 'GET', '/'],
+  ['settlements', '/settlements', 'GET', '/outstanding'],
+  ['settlements', '/settlements', 'POST', '/'],
+  ['finance', '/finance', 'GET', '/balances'],
+  ['finance', '/finance', 'GET', '/ledger'],
+  ['dashboard', '/dashboard', 'GET', '/summary'],
 ];
 
 describe('actual route permission coverage', () => {

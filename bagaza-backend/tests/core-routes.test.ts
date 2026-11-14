@@ -25,7 +25,47 @@ const { prisma } = vi.hoisted(() => ({
     orders: {
       create: vi.fn(),
       findUnique: vi.fn(),
+      findMany: vi.fn(),
+      count: vi.fn(),
+      update: vi.fn(),
       updateMany: vi.fn(),
+      aggregate: vi.fn(),
+      groupBy: vi.fn(),
+    },
+    order_status_history: {
+      create: vi.fn(),
+    },
+    product_variants: {
+      findUnique: vi.fn(),
+      findFirst: vi.fn(),
+      findMany: vi.fn(),
+      count: vi.fn(),
+      create: vi.fn(),
+      update: vi.fn(),
+      updateMany: vi.fn(),
+      aggregate: vi.fn(),
+    },
+    order_items: {
+      create: vi.fn(),
+    },
+    stock_movements: {
+      create: vi.fn(),
+      findMany: vi.fn(),
+      count: vi.fn(),
+    },
+    ledger_entries: {
+      createMany: vi.fn(),
+      aggregate: vi.fn(),
+      groupBy: vi.fn(),
+      findMany: vi.fn(),
+      count: vi.fn(),
+    },
+    deliveries: {
+      upsert: vi.fn(),
+      update: vi.fn(),
+      findUnique: vi.fn(),
+      findMany: vi.fn(),
+      count: vi.fn(),
     },
     supplier_orders: {
       create: vi.fn(),
@@ -67,7 +107,7 @@ const { prisma } = vi.hoisted(() => ({
   },
 }));
 
-vi.mock('../dist/core/database/index.js', () => ({ prisma }));
+vi.mock('../src/core/database/index.js', () => ({ prisma }));
 
 let errorHandler: (error: FastifyError | Error, request: FastifyRequest, reply: FastifyReply) => void;
 let registerProductsRoutes: (app: FastifyInstance) => Promise<void>;
@@ -80,15 +120,15 @@ let registerDistributionRoutes: (app: FastifyInstance) => Promise<void>;
 let registerWhatsappRoutes: (app: FastifyInstance) => Promise<void>;
 
 beforeAll(async () => {
-  ({ errorHandler } = await import('../dist/core/errors/error-handler.js'));
-  ({ registerProductsRoutes } = await import('../dist/domains/products/routes/products.routes.js'));
-  ({ registerCategoriesRoutes } = await import('../dist/domains/categories/routes/categories.routes.js'));
-  ({ registerInventoryRoutes } = await import('../dist/domains/inventory/routes/inventory.routes.js'));
-  ({ registerOrdersRoutes } = await import('../dist/domains/orders/routes/orders.routes.js'));
-  ({ registerSuppliersRoutes } = await import('../dist/domains/stores/routes/stores.routes.js'));
-  ({ registerConversationsRoutes } = await import('../dist/domains/conversations/routes/conversations.routes.js'));
-  ({ registerDistributionRoutes } = await import('../dist/domains/marketing/routes/marketing.routes.js'));
-  ({ registerWhatsappRoutes } = await import('../dist/domains/whatsapp/routes/whatsapp.routes.js'));
+  ({ errorHandler } = await import('../src/core/errors/error-handler.js'));
+  ({ registerProductsRoutes } = await import('../src/domains/products/routes/products.routes.js'));
+  ({ registerCategoriesRoutes } = await import('../src/domains/categories/routes/categories.routes.js'));
+  ({ registerInventoryRoutes } = await import('../src/domains/inventory/routes/inventory.routes.js'));
+  ({ registerOrdersRoutes } = await import('../src/domains/orders/routes/orders.routes.js'));
+  ({ registerSuppliersRoutes } = await import('../src/domains/stores/routes/stores.routes.js'));
+  ({ registerConversationsRoutes } = await import('../src/domains/conversations/routes/conversations.routes.js'));
+  ({ registerDistributionRoutes } = await import('../src/domains/marketing/routes/marketing.routes.js'));
+  ({ registerWhatsappRoutes } = await import('../src/domains/whatsapp/routes/whatsapp.routes.js'));
 });
 
 async function buildTestApp() {
@@ -193,197 +233,103 @@ describe('products and categories routes', () => {
 });
 
 describe('orders and inventory routes', () => {
-  it('creates an order and decrements stock inside one transaction', async () => {
+  it('creates an order through variants and mirrors the first item into legacy columns', async () => {
     const app = await buildTestApp();
-    prisma.customers.findUnique.mockResolvedValue({ id: 1 });
-    prisma.products.findUnique.mockResolvedValue({ id: 10, sell_price: 200, quantity: 3 });
-    prisma.products.updateMany.mockResolvedValue({ count: 1 });
-    prisma.orders.create.mockResolvedValue({ id: 99, customer_id: 1, product_id: 10, quantity: 2, total_price: 400 });
+    prisma.customers.findUnique.mockResolvedValue({ id: 1, phone: '+201012345678', address: null });
+    prisma.product_variants.findUnique.mockResolvedValue({
+      id: 7,
+      product_id: 10,
+      sell_price: '150.00',
+      buy_price: '100.00',
+      is_active: true,
+      products: {
+        id: 10,
+        name: 'Bag',
+        sell_price: '150.00',
+        buy_price: '100.00',
+        availability_mode: 'stock',
+        supplier_id: null,
+      },
+    });
+    prisma.orders.create.mockResolvedValue({ id: 99 });
+    prisma.orders.update.mockResolvedValue({
+      id: 99,
+      order_number: 'BGZ-000099',
+      status: 'awaiting_admin',
+      total_price: '300.00',
+      order_items: [],
+    });
 
     const response = await app.inject({
       method: 'POST',
       url: '/orders',
-      payload: { customer_id: 1, product_id: 10, quantity: 2 },
+      payload: {
+        customer: { phone: '01012345678' },
+        items: [{ variant_id: 7, quantity: 2 }],
+      },
     });
 
     expect(response.statusCode).toBe(201);
     expect(prisma.$transaction).toHaveBeenCalledWith(expect.any(Function));
-    expect(prisma.products.updateMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { id: 10, quantity: { gte: 2 } },
-        data: expect.objectContaining({ quantity: { decrement: 2 } }),
-      }),
-    );
     expect(prisma.orders.create).toHaveBeenCalledWith(
       expect.objectContaining({
-        data: expect.objectContaining({ total_price: 400 }),
-      }),
-    );
-    await app.close();
-  });
-
-  it('rejects an order with a missing product before stock is changed', async () => {
-    const app = await buildTestApp();
-    prisma.customers.findUnique.mockResolvedValue({ id: 1 });
-    prisma.products.findUnique.mockResolvedValue(null);
-
-    const response = await app.inject({
-      method: 'POST',
-      url: '/orders',
-      payload: { customer_id: 1, product_id: 404, quantity: 1 },
-    });
-
-    expect(response.statusCode).toBe(400);
-    expect(response.json()).toMatchObject({
-      success: false,
-      error: { code: 'BAD_REQUEST', message: 'Product does not exist' },
-    });
-    expect(prisma.products.updateMany).not.toHaveBeenCalled();
-    expect(prisma.orders.create).not.toHaveBeenCalled();
-    await app.close();
-  });
-
-  it('rejects unavailable quantity and does not create a partial order', async () => {
-    const app = await buildTestApp();
-    prisma.customers.findUnique.mockResolvedValue({ id: 1 });
-    prisma.products.findUnique.mockResolvedValue({ id: 10, sell_price: 200, quantity: 1 });
-
-    const response = await app.inject({
-      method: 'POST',
-      url: '/orders',
-      payload: { customer_id: 1, product_id: 10, quantity: 2 },
-    });
-
-    expect(response.statusCode).toBe(400);
-    expect(prisma.products.updateMany).not.toHaveBeenCalled();
-    expect(prisma.orders.create).not.toHaveBeenCalled();
-    await app.close();
-  });
-
-  it('does not create an order when guarded stock decrement fails', async () => {
-    const app = await buildTestApp();
-    prisma.customers.findUnique.mockResolvedValue({ id: 1 });
-    prisma.products.findUnique.mockResolvedValue({ id: 10, sell_price: 200, quantity: 2 });
-    prisma.products.updateMany.mockResolvedValue({ count: 0 });
-
-    const response = await app.inject({
-      method: 'POST',
-      url: '/orders',
-      payload: { customer_id: 1, product_id: 10, quantity: 2 },
-    });
-
-    expect(response.statusCode).toBe(400);
-    expect(prisma.orders.create).not.toHaveBeenCalled();
-    await app.close();
-  });
-
-  it('prevents concurrent orders from exceeding available stock', async () => {
-    const app = await buildTestApp();
-    let stock = 1;
-    prisma.customers.findUnique.mockResolvedValue({ id: 1 });
-    prisma.products.findUnique.mockResolvedValue({ id: 10, sell_price: 100, quantity: 1 });
-    prisma.products.updateMany.mockImplementation(async ({ where }) => {
-      if (stock >= where.quantity.gte) {
-        stock -= where.quantity.gte;
-        return { count: 1 };
-      }
-      return { count: 0 };
-    });
-    prisma.orders.create.mockImplementation(async () => ({ id: Math.random(), customer_id: 1, product_id: 10, quantity: 1, total_price: 100 }));
-
-    const [first, second] = await Promise.all([
-      app.inject({ method: 'POST', url: '/orders', payload: { customer_id: 1, product_id: 10, quantity: 1 } }),
-      app.inject({ method: 'POST', url: '/orders', payload: { customer_id: 1, product_id: 10, quantity: 1 } }),
-    ]);
-
-    expect([first.statusCode, second.statusCode].sort()).toEqual([201, 400]);
-    expect(prisma.orders.create).toHaveBeenCalledTimes(1);
-    expect(stock).toBe(0);
-    await app.close();
-  });
-
-  it('cancels an order and restores its inventory exactly once', async () => {
-    const app = await buildTestApp();
-    prisma.orders.findUnique.mockResolvedValue({
-      id: 50,
-      status: 'pending',
-      product_id: 10,
-      quantity: 3,
-      customers: {},
-      products: {},
-      invoices: [],
-    });
-    prisma.orders.updateMany.mockResolvedValue({ count: 1 });
-    prisma.products.updateMany.mockResolvedValue({ count: 1 });
-
-    const response = await app.inject({
-      method: 'PATCH',
-      url: '/orders/50',
-      payload: { status: 'cancelled' },
-    });
-
-    expect(response.statusCode).toBe(200);
-    expect(response.json().data.status).toBe('cancelled');
-    expect(prisma.orders.updateMany).toHaveBeenCalledWith({
-      where: { id: 50, status: 'pending' },
-      data: { status: 'cancelled' },
-    });
-    expect(prisma.products.updateMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { id: 10 },
         data: expect.objectContaining({
-          quantity: { increment: 3 },
+          customer_id: 1,
+          product_id: 10,
+          quantity: 2,
+          status: 'awaiting_admin',
+          order_items: {
+            create: [
+              expect.objectContaining({ variant_id: 7, quantity: 2, unit_price: expect.anything() }),
+            ],
+          },
         }),
       }),
     );
     await app.close();
   });
 
-  it('rejects invalid order status transitions without changing stock', async () => {
+  it('rejects an order whose variant does not exist before anything is written', async () => {
+    const app = await buildTestApp();
+    prisma.customers.findUnique.mockResolvedValue({ id: 1, phone: '+201012345678', address: null });
+    prisma.product_variants.findUnique.mockResolvedValue(null);
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/orders',
+      payload: {
+        customer: { id: 1 },
+        items: [{ variant_id: 404, quantity: 1 }],
+      },
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toMatchObject({
+      success: false,
+      error: { code: 'BAD_REQUEST', message: 'Variant 404 does not exist' },
+    });
+    expect(prisma.orders.create).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it('returns 409 when the requested status transition is not allowed', async () => {
     const app = await buildTestApp();
     prisma.orders.findUnique.mockResolvedValue({
       id: 51,
-      status: 'completed',
-      product_id: 10,
-      quantity: 2,
-      customers: {},
-      products: {},
-      invoices: [],
+      status: 'delivered',
+      order_items: [],
+      deliveries: null,
     });
 
     const response = await app.inject({
       method: 'PATCH',
       url: '/orders/51',
-      payload: { status: 'cancelled' },
+      payload: { status: 'preparing' },
     });
 
     expect(response.statusCode).toBe(409);
-    expect(prisma.orders.updateMany).not.toHaveBeenCalled();
-    expect(prisma.products.updateMany).not.toHaveBeenCalled();
-    await app.close();
-  });
-
-  it('does not restore inventory again when an order is already cancelled', async () => {
-    const app = await buildTestApp();
-    prisma.orders.findUnique.mockResolvedValue({
-      id: 52,
-      status: 'cancelled',
-      product_id: 10,
-      quantity: 2,
-      customers: {},
-      products: {},
-      invoices: [],
-    });
-
-    const response = await app.inject({
-      method: 'PATCH',
-      url: '/orders/52',
-      payload: { status: 'cancelled' },
-    });
-
-    expect(response.statusCode).toBe(200);
-    expect(prisma.orders.updateMany).not.toHaveBeenCalled();
-    expect(prisma.products.updateMany).not.toHaveBeenCalled();
+    expect(response.json()).toMatchObject({ success: false, error: { code: 'INVALID_STATUS_TRANSITION' } });
+    expect(prisma.orders.update).not.toHaveBeenCalled();
     await app.close();
   });
 
@@ -394,14 +340,14 @@ describe('orders and inventory routes', () => {
     const response = await app.inject({
       method: 'PATCH',
       url: '/orders/404',
-      payload: { status: 'cancelled' },
+      payload: { status: 'preparing' },
     });
 
     expect(response.statusCode).toBe(404);
-    expect(prisma.orders.updateMany).not.toHaveBeenCalled();
-    expect(prisma.products.updateMany).not.toHaveBeenCalled();
+    expect(prisma.orders.update).not.toHaveBeenCalled();
     await app.close();
   });
+
   it('uses guarded atomic inventory delta updates', async () => {
     const app = await buildTestApp();
     prisma.products.updateMany.mockResolvedValue({ count: 1 });

@@ -8,7 +8,7 @@ const authMocks = vi.hoisted(() => ({
   getMe: vi.fn(),
 }));
 
-vi.mock('../dist/domains/auth/services/auth.service.js', () => authMocks);
+vi.mock('../src/domains/auth/services/auth.service.js', () => authMocks);
 
 describe('auth and authorization enforcement', () => {
   beforeEach(() => {
@@ -16,7 +16,7 @@ describe('auth and authorization enforcement', () => {
   });
 
   it('keeps health public', async () => {
-    const { buildApp } = await import('../dist/app.js');
+    const { buildApp } = await import('../src/app.js');
     const app = await buildApp();
 
     const response = await app.inject({ method: 'GET', url: '/health' });
@@ -27,7 +27,7 @@ describe('auth and authorization enforcement', () => {
   });
 
   it('blocks business routes without authentication', async () => {
-    const { buildApp } = await import('../dist/app.js');
+    const { buildApp } = await import('../src/app.js');
     const app = await buildApp();
 
     const response = await app.inject({ method: 'GET', url: '/products' });
@@ -48,7 +48,7 @@ describe('auth and authorization enforcement', () => {
       roles: ['sales'],
       permissions: ['products.read'],
     });
-    const { buildApp } = await import('../dist/app.js');
+    const { buildApp } = await import('../src/app.js');
     const app = await buildApp();
 
     const response = await app.inject({
@@ -83,7 +83,7 @@ describe('auth and authorization enforcement', () => {
       roles: ['admin'],
       permissions: ['products.read'],
     });
-    const { buildApp } = await import('../dist/app.js');
+    const { buildApp } = await import('../src/app.js');
     const app = await buildApp();
 
     const response = await app.inject({
@@ -107,7 +107,7 @@ describe('auth and authorization enforcement', () => {
         code: 'UNAUTHORIZED',
       }),
     );
-    const { buildApp } = await import('../dist/app.js');
+    const { buildApp } = await import('../src/app.js');
     const app = await buildApp();
 
     const response = await app.inject({
@@ -132,7 +132,7 @@ describe('auth and authorization enforcement', () => {
       permissions: [],
     });
     authMocks.logout.mockResolvedValue(undefined);
-    const { buildApp } = await import('../dist/app.js');
+    const { buildApp } = await import('../src/app.js');
     const app = await buildApp();
 
     const response = await app.inject({

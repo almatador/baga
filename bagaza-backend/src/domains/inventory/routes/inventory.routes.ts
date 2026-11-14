@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { prisma } from '../../../core/database/index.js';
 import { badRequest, idParamSchema, notFound, pageArgs, paginationSchema, sendOk } from '../../../core/http/route-utils.js';
+import { adjustStock, receiveStock } from '../services/stock.service.js';
 
 const quantityBodySchema = z.object({
   quantity: z.number().int().nonnegative().optional(),
@@ -70,5 +71,117 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
       });
     });
     return sendOk(reply, product);
+  });
+
+  // ── Variant-level stock (source of truth for the new order flow) ──────────
+
+  app.get('/variants', async (request, reply) => {
+    const query = paginationSchema.extend({
+      product_id: z.coerce.number().int().positive().optional(),
+      low_stock: z.coerce.boolean().optional(),
+    }).parse(request.query);
+
+    const where = {
+      ...(query.product_id ? { product_id: query.product_id } : {}),
+      ...(query.q
+        ? {
+            OR: [
+              { sku: { contains: query.q } },
+              { color: { contains: query.q } },
+              { products: { name: { contains: query.q } } },
+            ],
+          }
+        : {}),
+    };
+
+    const [items, total] = await prisma.$transaction([
+      prisma.product_variants.findMany({
+        where,
+        include: { products: { select: { id: true, name: true, code: true } } },
+        orderBy: { id: query.sortDir },
+        ...pageArgs(query.page, query.limit),
+      }),
+      prisma.product_variants.count({ where }),
+    ]);
+
+    const rows = items
+      .map((variant) => ({ ...variant, available_qty: variant.stock_qty - variant.reserved_qty }))
+      .filter((variant) => (query.low_stock ? variant.available_qty <= 3 : true));
+
+    return sendOk(reply, { items: rows, total, page: query.page, limit: query.limit });
+  });
+
+  app.get('/variants/:variantId/movements', async (request, reply) => {
+    const { variantId } = z
+      .object({ variantId: z.coerce.number().int().positive() })
+      .parse(request.params);
+    const query = paginationSchema.parse(request.query);
+
+    const where = { variant_id: variantId };
+    const [items, total] = await prisma.$transaction([
+      prisma.stock_movements.findMany({
+        where,
+        orderBy: { id: 'desc' },
+        ...pageArgs(query.page, query.limit),
+      }),
+      prisma.stock_movements.count({ where }),
+    ]);
+
+    return sendOk(reply, { items, total, page: query.page, limit: query.limit });
+  });
+
+  app.post('/variants/:variantId/receive', async (request, reply) => {
+    const { variantId } = z
+      .object({ variantId: z.coerce.number().int().positive() })
+      .parse(request.params);
+    const body = z
+      .object({
+        quantity: z.number().int().positive().max(100000),
+        note: z.string().trim().max(500).optional(),
+      })
+      .parse(request.body);
+
+    const result = await prisma.$transaction(async (tx) => {
+      await receiveStock(tx, {
+        variantId,
+        quantity: body.quantity,
+        actor: { type: 'admin', id: request.auth?.userId ?? null },
+        note: body.note ?? 'Stock received',
+      });
+      return tx.product_variants.findUniqueOrThrow({ where: { id: variantId } });
+    });
+
+    return sendOk(reply, result);
+  });
+
+  app.post('/variants/:variantId/adjust', async (request, reply) => {
+    const { variantId } = z
+      .object({ variantId: z.coerce.number().int().positive() })
+      .parse(request.params);
+    const body = z
+      .object({
+        delta: z.number().int().optional(),
+        absolute: z.number().int().nonnegative().optional(),
+        note: z.string().trim().min(3).max(500),
+        movement: z.enum(['adjust', 'damage']).default('adjust'),
+      })
+      .refine((value) => value.delta !== undefined || value.absolute !== undefined, {
+        message: 'delta or absolute is required',
+      })
+      .parse(request.body);
+
+    const result = await prisma.$transaction(async (tx) => {
+      await adjustStock(tx, {
+        variantId,
+        delta: body.delta,
+        absolute: body.absolute,
+        actor: { type: 'admin', id: request.auth?.userId ?? null },
+        note: body.note,
+        movement: body.movement,
+      });
+      return tx.product_variants.findUniqueOrThrow({ where: { id: variantId } });
+    });
+
+    return sendOk(reply, result);
   });
 }
