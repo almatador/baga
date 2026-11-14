@@ -16,6 +16,9 @@ coverage/
 logs/
 npm-debug.log*
 
+# WhatsApp session credentials — NEVER commit
+.wa-session*/
+
 # OS / editor
 .DS_Store
 Thumbs.db

@@ -21,6 +21,7 @@
     "db:seed": "tsx prisma/seed.ts",
     "smoke:auth": "tsx scripts/smoke-auth.ts",
     "smoke:commerce": "tsx scripts/smoke-commerce.ts",
+    "worker": "tsx scripts/whatsapp-worker.ts",
     "prepare": "husky"
   },
   "keywords": [],

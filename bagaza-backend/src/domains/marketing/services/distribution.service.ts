@@ -71,7 +71,9 @@ export async function enqueueProductBroadcast(input: {
         payload_json: payloadJson,
         payload_hash: payloadHash,
         idempotency_key: `${prefix}:${targetId}`,
-        run_at: input.runAt ?? new Date(),
+        // MySQL DATETIME(0) rounds fractional seconds *up*, which can push a
+        // job one second into the future and hide it from an immediate drain.
+        run_at: floorToSecond(input.runAt ?? new Date()),
         status: 'queued',
       },
     });
@@ -236,6 +238,11 @@ function backoffMs(attempt: number): number {
 
 function isoDay(date: Date): string {
   return date.toISOString().slice(0, 10);
+}
+
+/** DATETIME(0) has second precision; truncate before writing, never round up. */
+function floorToSecond(date: Date): Date {
+  return new Date(Math.floor(date.getTime() / 1000) * 1000);
 }
 
 export function stableStringify(value: unknown): string {
