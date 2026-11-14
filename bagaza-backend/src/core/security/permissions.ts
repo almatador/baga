@@ -217,6 +217,10 @@ export function permissionForRoute(
     return verb === 'GET' ? permissions.finance.read : undefined;
   }
 
+  if (prefix === '/users') {
+    return permissions.users.manage;
+  }
+
   if (prefix === '/settings') {
     if (verb === 'GET') return permissions.settings.read;
     if (verb === 'PUT' || verb === 'POST' || verb === 'PATCH') return permissions.settings.manage;

@@ -113,6 +113,8 @@ try {
     '/deliveries',
     '/deliveries/agents',
     '/inventory/variants',
+    '/users',
+    '/users/roles',
   ]) {
     const response = await app.inject({ method: 'GET', url, headers: admin });
     check(`GET ${url} → 200`, response.statusCode === 200, String(response.statusCode));
@@ -162,6 +164,39 @@ try {
   );
 
   // ── 2. order → approval ───────────────────────────────────────────────────
+  const intakeResponse = await app.inject({
+    method: 'POST',
+    url: '/orders/intake',
+    headers: admin,
+    payload: {
+      text: `محتاجة ${publishBody.data?.code} اللون أسود مقاس 30cm عدد 1`,
+      phone: '01099998888',
+      source: 'dm',
+    },
+  });
+  const intakeBody = intakeResponse.json() as {
+    data?: { status?: string; order?: { id: number; quantity: number } };
+  };
+  check(
+    'POST /orders/intake → creates an order from a WhatsApp-style message',
+    intakeResponse.statusCode === 201 &&
+      intakeBody.data?.status === 'created' &&
+      intakeBody.data?.order?.quantity === 1,
+    `${intakeResponse.statusCode} / qty ${intakeBody.data?.order?.quantity ?? '?'}`,
+  );
+
+  const ambiguousIntake = await app.inject({
+    method: 'POST',
+    url: '/orders/intake',
+    headers: admin,
+    payload: { text: 'عندكم شنطة سوداء؟', phone: '01099998888' },
+  });
+  check(
+    'POST /orders/intake → 422 when no product code is present',
+    ambiguousIntake.statusCode === 422,
+    String(ambiguousIntake.statusCode),
+  );
+
   const orderResponse = await app.inject({
     method: 'POST',
     url: '/orders',

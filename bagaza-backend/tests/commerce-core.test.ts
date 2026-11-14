@@ -17,6 +17,11 @@ import {
   ORDER_TRANSITIONS,
   STOCK_HOLDING_STATUSES,
 } from '../src/domains/orders/constants/order-state.js';
+import {
+  normalizeText,
+  parseOrderMessage,
+  type CatalogProduct,
+} from '../src/domains/orders/services/intake.parser.js';
 
 describe('money helpers', () => {
   it('never uses float arithmetic for cents', () => {
@@ -96,5 +101,63 @@ describe('order state machine', () => {
       'ready',
       'out_for_delivery',
     ]);
+  });
+});
+
+describe('deterministic WhatsApp intake', () => {
+  const catalog: CatalogProduct[] = [
+    {
+      id: 1,
+      code: 'BGZ-P12',
+      name: 'حقيبة جلد',
+      availability_mode: 'stock',
+      variants: [
+        { id: 11, color: 'أسود', size: 'M', stock_qty: 5, reserved_qty: 0 },
+        { id: 12, color: 'أسود', size: 'L', stock_qty: 2, reserved_qty: 0 },
+        { id: 13, color: 'بيج', size: 'M', stock_qty: 0, reserved_qty: 0 },
+      ],
+    },
+  ];
+
+  it('folds Arabic orthography and Arabic-Indic digits', () => {
+    expect(normalizeText('أسود ٣')).toBe('اسود 3');
+    expect(normalizeText('بِيج')).toBe('بيج');
+  });
+
+  it('resolves the exact variant from code + colour + size', () => {
+    const result = parseOrderMessage('BGZ-P12 أسود مقاس L عدد 2', catalog);
+    expect(result.matched).toBe(true);
+    if (!result.matched) return;
+    expect(result.variantId).toBe(12);
+    expect(result.quantity).toBe(2);
+    expect(result.missing).toEqual([]);
+  });
+
+  it('defaults quantity to one and infers a size when only one exists for the colour', () => {
+    const result = parseOrderMessage('bgz-p12 بيج', catalog);
+    expect(result.matched).toBe(true);
+    if (!result.matched) return;
+    expect(result.variantId).toBe(13);
+    expect(result.quantity).toBe(1);
+    expect(result.missing).toEqual([]);
+  });
+
+  it('asks for the colour instead of guessing when several colours exist', () => {
+    const result = parseOrderMessage('محتاجة BGZ-P12 مقاس M', catalog);
+    expect(result.matched).toBe(true);
+    if (!result.matched) return;
+    expect(result.missing).toContain('اللون');
+  });
+
+  it('asks for the size instead of guessing when the colour has several sizes', () => {
+    const result = parseOrderMessage('BGZ-P12 أسود', catalog);
+    expect(result.matched).toBe(true);
+    if (!result.matched) return;
+    expect(result.missing).toContain('المقاس');
+  });
+
+  it('ignores messages without a known product code', () => {
+    const result = parseOrderMessage('عندكم شنطة سوداء؟', catalog);
+    expect(result.matched).toBe(false);
   });
 });

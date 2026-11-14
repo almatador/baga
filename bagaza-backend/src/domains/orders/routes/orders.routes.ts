@@ -14,6 +14,7 @@ import {
   recordSupplierResponse,
   requestSupplierConfirmation,
 } from '../services/orders.service.js';
+import { intakeMessage } from '../services/intake.service.js';
 import { ORDER_STATUS, PAYMENT_METHOD, ORDER_SOURCE, SUPPLIER_STATUS } from '../constants/order-state.js';
 
 const actorOf = (request: FastifyRequest): Actor => ({
@@ -81,6 +82,18 @@ const approveSchema = z.object({
   mark_prepaid_as_paid: z.boolean().optional(),
 });
 
+const intakeSchema = z
+  .object({
+    text: z.string().trim().min(1).max(2000),
+    phone: z.string().trim().min(5).max(30).optional(),
+    customer_id: z.number().int().positive().optional(),
+    source: z.enum(ORDER_SOURCE).default('dm'),
+    group_id: z.number().int().positive().optional().nullable(),
+  })
+  .refine((value) => Boolean(value.phone) || value.customer_id !== undefined, {
+    message: 'phone or customer_id is required',
+  });
+
 export async function registerOrdersRoutes(app: FastifyInstance) {
   app.get('/', async (request, reply) => {
     const query = listQuerySchema.parse(request.query);
@@ -97,6 +110,47 @@ export async function registerOrdersRoutes(app: FastifyInstance) {
     const body = createSchema.parse(request.body);
     const result = await createOrder(body, actorOf(request));
     return sendOk(reply, result.order, 201);
+  });
+
+  /**
+   * Deterministic WhatsApp intake. Safe to call from the engine or manually
+   * from the admin UI when a customer sends a message the bot could not handle.
+   */
+  app.post('/intake', async (request, reply) => {
+    const body = intakeSchema.parse(request.body);
+    const outcome = await intakeMessage(body, actorOf(request));
+
+    if (outcome.kind === 'ignored') {
+      return reply.status(422).send({
+        success: false,
+        error: {
+          code: 'INTAKE_NOT_MATCHED',
+          message: 'The message does not contain a known product code',
+          details: { reason: outcome.reason },
+        },
+      });
+    }
+
+    if (outcome.kind === 'needs_info') {
+      return reply.status(200).send({
+        success: true,
+        data: {
+          status: 'needs_info',
+          questions: outcome.questions,
+          matched: outcome.parsed,
+        },
+      });
+    }
+
+    return sendOk(
+      reply,
+      {
+        status: 'created',
+        order: outcome.order,
+        matched: outcome.parsed,
+      },
+      201,
+    );
   });
 
   app.patch('/:id', async (request, reply) => {

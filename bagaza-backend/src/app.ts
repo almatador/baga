@@ -25,6 +25,7 @@ import { registerReservationsRoutes } from './domains/reservations/routes/reserv
 import { registerSettingsRoutes } from './domains/settings/routes/settings.routes.js';
 import { registerDeliveriesRoutes } from './domains/shipping/routes/deliveries.routes.js';
 import { registerSuppliersRoutes } from './domains/stores/routes/stores.routes.js';
+import { registerUsersRoutes } from './domains/users/routes/users.routes.js';
 import { registerWhatsappRoutes } from './domains/whatsapp/routes/whatsapp.routes.js';
 
 export async function buildApp() {
@@ -66,6 +67,7 @@ export async function buildApp() {
   await registerProtectedRoutes(app, '/agent', registerAgentRoutes);
   await registerProtectedRoutes(app, '/settlements', registerSettlementsRoutes);
   await registerProtectedRoutes(app, '/finance', registerFinanceRoutes);
+  await registerProtectedRoutes(app, '/users', registerUsersRoutes);
 
   return app;
 }

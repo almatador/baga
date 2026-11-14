@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify';
+import bcrypt from 'bcrypt';
 import { z } from 'zod';
 import { prisma } from '../../../core/database/index.js';
 import {
@@ -19,6 +20,26 @@ const deliveryQuerySchema = paginationSchema.extend({
 
 const reassignSchema = z.object({
   agent_id: z.coerce.bigint().positive(),
+});
+
+const agentCreateSchema = z.object({
+  username: z
+    .string()
+    .trim()
+    .min(3)
+    .max(100)
+    .regex(/^[A-Za-z0-9._-]+$/, 'Username may only contain letters, numbers, dot, dash and underscore'),
+  password: z.string().min(10).max(200),
+  phone: z.string().trim().min(8).max(20),
+  zone: z.string().trim().max(100).optional().nullable(),
+  daily_capacity: z.number().int().positive().max(200).optional(),
+});
+
+const agentUpdateSchema = z.object({
+  phone: z.string().trim().min(8).max(20).optional(),
+  zone: z.string().trim().max(100).optional().nullable(),
+  daily_capacity: z.number().int().positive().max(200).optional(),
+  is_active: z.boolean().optional(),
 });
 
 export async function registerDeliveriesRoutes(app: FastifyInstance) {
@@ -58,10 +79,80 @@ export async function registerDeliveriesRoutes(app: FastifyInstance) {
 
   app.get('/agents', async (_request, reply) => {
     const agents = await prisma.delivery_agents.findMany({
-      include: { users: { select: { username: true, status: true } } },
+      include: {
+        users: { select: { username: true, status: true } },
+        _count: { select: { deliveries: true, settlements: true } },
+      },
       orderBy: { created_at: 'desc' },
     });
-    return sendOk(reply, agents);
+
+    const activeCounts = await prisma.deliveries.groupBy({
+      by: ['agent_id'],
+      where: { status: { in: ['assigned', 'picked_up', 'out_for_delivery'] } },
+      _count: { _all: true },
+    });
+    const activeByAgent = new Map(activeCounts.map((row) => [row.agent_id.toString(), row._count._all]));
+
+    return sendOk(
+      reply,
+      agents.map((agent) => ({
+        ...agent,
+        activeDeliveries: activeByAgent.get(agent.user_id.toString()) ?? 0,
+      })),
+    );
+  });
+
+  app.post('/agents', async (request, reply) => {
+    const body = agentCreateSchema.parse(request.body);
+    const existing = await prisma.auth_users.findUnique({ where: { username: body.username } });
+    if (existing) conflict('Username is already taken');
+
+    const role = await prisma.auth_roles.findUnique({ where: { name: 'delivery_agent' } });
+    if (!role) badRequest('The delivery_agent role is missing — run the seed script');
+
+    const agent = await prisma.auth_users.create({
+      data: {
+        username: body.username,
+        password_hash: await bcrypt.hash(body.password, 12),
+        status: 'active',
+        user_roles: { create: { role_id: role.id } },
+        delivery_profile: {
+          create: {
+            phone: body.phone,
+            zone: body.zone ?? null,
+            daily_capacity: body.daily_capacity ?? 10,
+          },
+        },
+      },
+      select: {
+        id: true,
+        username: true,
+        status: true,
+        delivery_profile: true,
+      },
+    });
+
+    return sendOk(reply, agent, 201);
+  });
+
+  app.patch('/agents/:agentId', async (request, reply) => {
+    const { agentId } = z.object({ agentId: z.coerce.bigint().positive() }).parse(request.params);
+    const body = agentUpdateSchema.parse(request.body);
+
+    const existing = await prisma.delivery_agents.findUnique({ where: { user_id: agentId } });
+    if (!existing) badRequest('Delivery agent not found');
+
+    const profile = await prisma.delivery_agents.update({
+      where: { user_id: agentId },
+      data: {
+        ...(body.phone !== undefined ? { phone: body.phone } : {}),
+        ...(body.zone !== undefined ? { zone: body.zone } : {}),
+        ...(body.daily_capacity !== undefined ? { daily_capacity: body.daily_capacity } : {}),
+        ...(body.is_active !== undefined ? { is_active: body.is_active } : {}),
+      },
+    });
+
+    return sendOk(reply, profile);
   });
 
   app.get('/:id', async (request, reply) => {
