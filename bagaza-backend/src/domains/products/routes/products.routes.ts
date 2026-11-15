@@ -12,6 +12,7 @@ import {
   sendOk,
 } from '../../../core/http/route-utils.js';
 import { buildProductBroadcast } from '../services/publish.service.js';
+import { deleteImageByUrl, saveImage } from '../services/upload.service.js';
 
 const productImageSchema = z.object({
   url: z.string().trim().min(1),
@@ -123,6 +124,34 @@ export async function registerProductsRoutes(app: FastifyInstance) {
     return sendOk(reply, image, 201);
   });
 
+  /** Direct file upload (JPEG/PNG/WebP). `color` is an optional multipart field. */
+  app.post('/:id/images/upload', async (request, reply) => {
+    const { id } = idParamSchema.parse(request.params);
+    const exists = await prisma.products.count({ where: { id } });
+    if (!exists) notFound('Product not found');
+
+    const part = await request.file();
+    if (!part) badRequest('No image file was uploaded');
+
+    const buffer = await part.toBuffer();
+    const uploaded = await saveImage(buffer);
+
+    const colorField = part.fields?.color;
+    const rawColor = Array.isArray(colorField) ? colorField[0] : colorField;
+    const color =
+      rawColor && 'value' in rawColor ? String(rawColor.value).trim().slice(0, 100) : null;
+
+    const image = await prisma.product_images.create({
+      data: {
+        product_id: id,
+        url: uploaded.url,
+        color: color || null,
+      },
+    });
+
+    return sendOk(reply, image, 201);
+  });
+
   app.delete('/:id/images/:imageId', async (request, reply) => {
     const params = z.object({ id: z.coerce.number(), imageId: z.coerce.number() }).parse(request.params);
     const existing = await prisma.product_images.findFirst({
@@ -130,6 +159,7 @@ export async function registerProductsRoutes(app: FastifyInstance) {
     });
     if (!existing) notFound('Product image not found');
     const image = await prisma.product_images.delete({ where: { id: params.imageId } });
+    await deleteImageByUrl(existing.url);
     return sendOk(reply, image);
   });
 

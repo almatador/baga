@@ -1,7 +1,8 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { prisma } from '../../../core/database/index.js';
 import { pageArgs, paginationSchema, sendOk } from '../../../core/http/route-utils.js';
+import { fileStamp, toCsv } from '../../../core/utils/csv.js';
 import { money, moneyToString, ZERO } from '../../../core/utils/money.js';
 import { agentCashBalance, accounts } from '../services/ledger.service.js';
 
@@ -10,6 +11,27 @@ const ledgerQuerySchema = paginationSchema.extend({
   ref_type: z.string().trim().max(30).optional(),
   ref_id: z.coerce.bigint().positive().optional(),
 });
+
+const exportQuerySchema = z.object({
+  from: z.coerce.date().optional(),
+  to: z.coerce.date().optional(),
+  status: z.string().trim().max(30).optional(),
+  payment_status: z.string().trim().max(30).optional(),
+  account: z.string().trim().max(60).optional(),
+  ref_type: z.string().trim().max(30).optional(),
+});
+
+function sendCsv(reply: FastifyReply, filename: string, csv: string) {
+  return reply
+    .header('content-type', 'text/csv; charset=utf-8')
+    .header('content-disposition', `attachment; filename="${filename}"`)
+    .send(csv);
+}
+
+function dateRange(from?: Date, to?: Date) {
+  if (!from && !to) return undefined;
+  return { ...(from ? { gte: from } : {}), ...(to ? { lte: to } : {}) };
+}
 
 export async function registerFinanceRoutes(app: FastifyInstance) {
   /**
@@ -74,6 +96,132 @@ export async function registerFinanceRoutes(app: FastifyInstance) {
     });
     const balance = money(agg._sum.debit ?? 0).minus(money(agg._sum.credit ?? 0));
     return sendOk(reply, { customer_id: customerId, outstanding: moneyToString(balance) });
+  });
+
+  app.get('/export/orders.csv', async (request, reply) => {
+    const query = exportQuerySchema.parse(request.query);
+    const createdAt = dateRange(query.from, query.to);
+
+    const orders = await prisma.orders.findMany({
+      where: {
+        ...(createdAt ? { created_at: createdAt } : {}),
+        ...(query.status ? { status: query.status as never } : {}),
+        ...(query.payment_status ? { payment_status: query.payment_status } : {}),
+      },
+      include: { customers: true, order_items: true },
+      orderBy: { created_at: 'desc' },
+      take: 5000,
+    });
+
+    const csv = toCsv(
+      [
+        'كود الطلب',
+        'التاريخ',
+        'العميل',
+        'الموبايل',
+        'الحالة',
+        'حالة الدفع',
+        'طريقة الدفع',
+        'الكمية',
+        'الإجمالي',
+        'التكلفة',
+        'الربح',
+        'المصدر',
+        'العنوان',
+      ],
+      orders.map((order) => {
+        const total = money(order.total_price);
+        const cost = money(order.cost_total);
+        return [
+          order.order_number ?? order.id,
+          order.created_at.toISOString(),
+          order.customers.name,
+          order.customers.phone,
+          order.status,
+          order.payment_status,
+          order.payment_method,
+          order.quantity,
+          moneyToString(total),
+          moneyToString(cost),
+          moneyToString(total.minus(cost)),
+          order.source,
+          order.address_snapshot && typeof order.address_snapshot === 'object'
+            ? ((order.address_snapshot as Record<string, unknown>).address ?? '')
+            : '',
+        ];
+      }),
+    );
+
+    return sendCsv(reply, `bagaza-orders-${fileStamp()}.csv`, csv);
+  });
+
+  app.get('/export/ledger.csv', async (request, reply) => {
+    const query = exportQuerySchema.parse(request.query);
+    const createdAt = dateRange(query.from, query.to);
+
+    const entries = await prisma.ledger_entries.findMany({
+      where: {
+        ...(createdAt ? { created_at: createdAt } : {}),
+        ...(query.account ? { account: { contains: query.account } } : {}),
+        ...(query.ref_type ? { ref_type: query.ref_type } : {}),
+      },
+      orderBy: { id: 'desc' },
+      take: 20000,
+    });
+
+    const csv = toCsv(
+      ['التاريخ', 'الحساب', 'مدين', 'دائن', 'نوع المرجع', 'رقم المرجع', 'ملاحظة'],
+      entries.map((entry) => [
+        entry.created_at.toISOString(),
+        entry.account,
+        moneyToString(money(entry.debit)),
+        moneyToString(money(entry.credit)),
+        entry.ref_type,
+        entry.ref_id?.toString() ?? '',
+        entry.note ?? '',
+      ]),
+    );
+
+    return sendCsv(reply, `bagaza-ledger-${fileStamp()}.csv`, csv);
+  });
+
+  app.get('/export/returns.csv', async (request, reply) => {
+    const query = exportQuerySchema.parse(request.query);
+    const createdAt = dateRange(query.from, query.to);
+
+    const returns = await prisma.order_returns.findMany({
+      where: createdAt ? { created_at: createdAt } : {},
+      include: {
+        orders: { include: { customers: true } },
+      },
+      orderBy: { created_at: 'desc' },
+      take: 5000,
+    });
+
+    const csv = toCsv(
+      [
+        'تاريخ المرتجع',
+        'كود الطلب',
+        'العميل',
+        'الموبايل',
+        'السبب',
+        'قيمة الاسترداد',
+        'مصدر الاسترداد',
+        'تم إرجاع المخزون',
+      ],
+      returns.map((row) => [
+        row.created_at.toISOString(),
+        row.orders.order_number ?? row.orders.id,
+        row.orders.customers.name,
+        row.orders.customers.phone,
+        row.reason,
+        moneyToString(money(row.refund_amount)),
+        row.refund_source,
+        row.restocked ? 'نعم' : 'لا',
+      ]),
+    );
+
+    return sendCsv(reply, `bagaza-returns-${fileStamp()}.csv`, csv);
   });
 
   app.get('/ledger', async (request, reply) => {
