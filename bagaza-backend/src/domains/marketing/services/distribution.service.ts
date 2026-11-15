@@ -55,13 +55,52 @@ export async function enqueueProductBroadcast(input: {
   const prefix = input.idempotencyPrefix ?? `broadcast:${input.productId}:${isoDay(new Date())}`;
 
   const created = [];
+  const skipped: Array<{ targetId: string; reason: string; nextRunAt: string | null }> = [];
+  const now = new Date();
+
   for (const targetId of input.targetIds) {
     const target = await prisma.platform_targets.findUnique({ where: { id: targetId } });
     if (!target) notFound(`Target ${targetId} not found`);
-    if (!target.active) continue;
+    if (!target.active) {
+      skipped.push({ targetId: targetId.toString(), reason: 'target_inactive', nextRunAt: null });
+      continue;
+    }
+
+    const idempotencyKey = `${prefix}:${targetId}`;
+    const existing = await prisma.distribution_jobs.findUnique({
+      where: { idempotency_key: idempotencyKey },
+    });
+    if (existing) {
+      created.push(existing);
+      continue;
+    }
+
+    // Daily cap: count jobs created today that were not cancelled.
+    const usedToday = await prisma.distribution_jobs.count({
+      where: {
+        target_id: targetId,
+        created_at: { gte: startOfDay(now) },
+        status: { notIn: ['canceled', 'dead'] },
+      },
+    });
+    if (target.daily_cap !== null && usedToday >= target.daily_cap) {
+      skipped.push({
+        targetId: targetId.toString(),
+        reason: 'daily_cap_reached',
+        nextRunAt: startOfNextDay(now).toISOString(),
+      });
+      continue;
+    }
+
+    // Cooldown: never post twice to the same group too quickly.
+    let runAt = floorToSecond(input.runAt ?? now);
+    if (target.cooldown_seconds && target.last_success_at) {
+      const earliest = new Date(target.last_success_at.getTime() + target.cooldown_seconds * 1000);
+      if (earliest > runAt) runAt = floorToSecond(earliest);
+    }
 
     const job = await prisma.distribution_jobs.upsert({
-      where: { idempotency_key: `${prefix}:${targetId}` },
+      where: { idempotency_key: idempotencyKey },
       update: {},
       create: {
         platform: target.platform,
@@ -70,10 +109,10 @@ export async function enqueueProductBroadcast(input: {
         product_id: BigInt(input.productId),
         payload_json: payloadJson,
         payload_hash: payloadHash,
-        idempotency_key: `${prefix}:${targetId}`,
+        idempotency_key: idempotencyKey,
         // MySQL DATETIME(0) rounds fractional seconds *up*, which can push a
         // job one second into the future and hide it from an immediate drain.
-        run_at: floorToSecond(input.runAt ?? new Date()),
+        run_at: runAt,
         status: 'queued',
       },
     });
@@ -81,7 +120,7 @@ export async function enqueueProductBroadcast(input: {
     created.push(job);
   }
 
-  return { payload, jobs: created };
+  return { payload, jobs: created, skipped };
 }
 
 /**
@@ -123,6 +162,43 @@ export async function runNextJob(sender: DistributionSender) {
       },
     });
     return { jobId: candidate.id.toString(), status: 'deferred' as const };
+  }
+
+  const target = candidate.platform_targets;
+
+  // Cooldown between two posts to the same target.
+  if (target.cooldown_seconds && target.last_success_at) {
+    const earliest = new Date(target.last_success_at.getTime() + target.cooldown_seconds * 1000);
+    if (earliest > now) {
+      return deferJob(candidate.id, earliest, 'Target cooldown is active');
+    }
+  }
+
+  // Daily cap measured by actual send attempts, not by queued jobs.
+  if (target.daily_cap !== null) {
+    const attemptsToday = await prisma.distribution_attempts.count({
+      where: {
+        created_at: { gte: startOfDay(now) },
+        distribution_jobs: { target_id: target.id },
+      },
+    });
+    if (attemptsToday >= target.daily_cap) {
+      return deferJob(candidate.id, startOfNextDay(now), 'Target daily cap reached');
+    }
+  }
+
+  // Per-minute rate limit.
+  if (target.rate_limit_per_min) {
+    const minuteAgo = new Date(now.getTime() - 60_000);
+    const attemptsLastMinute = await prisma.distribution_attempts.count({
+      where: {
+        created_at: { gte: minuteAgo },
+        distribution_jobs: { target_id: target.id },
+      },
+    });
+    if (attemptsLastMinute >= target.rate_limit_per_min) {
+      return deferJob(candidate.id, new Date(now.getTime() + 60_000), 'Target rate limit reached');
+    }
   }
 
   // Lease atomically — a second worker that raced us updates 0 rows and backs off.
@@ -234,6 +310,22 @@ export async function drainQueue(sender: DistributionSender, options: { max?: nu
 
 function backoffMs(attempt: number): number {
   return Math.min(2 ** attempt, 300) * 1000;
+}
+
+async function deferJob(jobId: bigint, runAt: Date, reason: string) {
+  await prisma.distribution_jobs.update({
+    where: { id: jobId },
+    data: { status: 'queued', run_at: floorToSecond(runAt), last_error: reason },
+  });
+  return { jobId: jobId.toString(), status: 'deferred' as const };
+}
+
+function startOfDay(date: Date): Date {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate());
+}
+
+function startOfNextDay(date: Date): Date {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1);
 }
 
 function isoDay(date: Date): string {

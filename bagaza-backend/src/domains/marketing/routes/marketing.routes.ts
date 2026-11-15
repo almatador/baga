@@ -103,6 +103,7 @@ export async function registerDistributionRoutes(app: FastifyInstance) {
         message: result.payload.text,
         images: result.payload.images,
         queued: result.jobs.length,
+        skipped: result.skipped,
         jobs: result.jobs.map((job) => ({ id: job.id.toString(), status: job.status })),
       },
       201,
