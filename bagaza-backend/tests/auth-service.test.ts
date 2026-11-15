@@ -12,7 +12,10 @@ const { prisma } = vi.hoisted(() => ({
   },
 }));
 
-vi.mock('../src/core/database/index.js', () => ({ prisma }));
+vi.mock('../src/core/database/index.js', () => ({
+  prisma,
+  transaction: (fn: (tx: unknown) => Promise<unknown>) => prisma.$transaction(fn),
+}));
 
 describe('auth service hardening', () => {
   beforeEach(() => {

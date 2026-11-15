@@ -15,6 +15,7 @@ const dbMocks = vi.hoisted(() => ({
 vi.mock('../src/domains/auth/services/auth.service.js', () => authMocks);
 vi.mock('../src/core/database/index.js', () => ({
   prisma: { $queryRaw: dbMocks.queryRaw },
+  transaction: vi.fn(),
 }));
 
 describe('auth and authorization enforcement', () => {

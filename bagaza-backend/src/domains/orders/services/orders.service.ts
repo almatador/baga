@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { Prisma } from '@prisma/client';
-import { prisma } from '../../../core/database/index.js';
+import { prisma, transaction } from '../../../core/database/index.js';
 import { badRequest, conflict, notFound } from '../../../core/http/route-utils.js';
 import {
   addMoney,
@@ -148,7 +148,7 @@ export async function createOrder(input: CreateOrderInput, actor: Actor) {
 }
 
 async function createOrderTransaction(input: CreateOrderInput, actor: Actor, key: string | null) {
-  return prisma.$transaction(async (tx) => {
+  return transaction(async (tx) => {
     const customer = await resolveCustomer(tx, input.customer, input.address ?? null);
 
     let subtotal: Money = ZERO;
@@ -338,7 +338,7 @@ export async function listOrders(query: {
 }
 
 export async function requestSupplierConfirmation(orderId: number, actor: Actor) {
-  return prisma.$transaction(async (tx) => {
+  return transaction(async (tx) => {
     const order = await tx.orders.findUnique({
       where: { id: orderId },
       include: { order_items: { include: { product_variants: { include: { products: true } } } } },
@@ -419,7 +419,7 @@ export async function recordSupplierResponse(
   ];
   if (!allowed.includes(input.response)) badRequest('Invalid supplier response');
 
-  return prisma.$transaction(async (tx) => {
+  return transaction(async (tx) => {
     const order = await tx.orders.findUnique({ where: { id: orderId } });
     if (!order) notFound('Order not found');
 
@@ -502,7 +502,7 @@ export async function approveOrder(
   actor: Actor,
   options: { markPrepaidAsPaid?: boolean } = {},
 ) {
-  return prisma.$transaction(async (tx) => {
+  return transaction(async (tx) => {
     const order = await tx.orders.findUnique({
       where: { id: orderId },
       include: {
@@ -604,7 +604,7 @@ export async function approveOrder(
 export async function cancelOrder(orderId: number, reason: string, actor: Actor) {
   if (!reason?.trim()) badRequest('Cancellation reason is required');
 
-  return prisma.$transaction(async (tx) => {
+  return transaction(async (tx) => {
     const order = await tx.orders.findUnique({
       where: { id: orderId },
       include: { order_items: true },
@@ -686,7 +686,7 @@ export async function advanceStatus(
     );
   }
 
-  return prisma.$transaction(async (tx) => {
+  return transaction(async (tx) => {
     const order = await tx.orders.findUnique({
       where: { id: orderId },
       include: { deliveries: true },
@@ -719,7 +719,7 @@ export async function advanceStatus(
   });
 }
 
-export async function assignAgent(orderId: number, agentId: bigint, actor: Actor) {  return prisma.$transaction(async (tx) => {
+export async function assignAgent(orderId: number, agentId: bigint, actor: Actor) {  return transaction(async (tx) => {
     const order = await tx.orders.findUnique({ where: { id: orderId } });
     if (!order) notFound('Order not found');
 
@@ -754,7 +754,7 @@ export async function assignAgent(orderId: number, agentId: bigint, actor: Actor
 
 /** Hand the parcel to the agent: order leaves the warehouse. */
 export async function markPickedUp(orderId: number, agentId: bigint, actor: Actor) {
-  return prisma.$transaction(async (tx) => {
+  return transaction(async (tx) => {
     const order = await tx.orders.findUnique({
       where: { id: orderId },
       include: { deliveries: true },
@@ -805,7 +805,7 @@ export async function deliverOrder(
   input: { collected_amount?: string | number | null; proof_url?: string | null },
   actor: Actor,
 ) {
-  return prisma.$transaction(async (tx) => {
+  return transaction(async (tx) => {
     const order = await tx.orders.findUnique({
       where: { id: orderId },
       include: { order_items: true, deliveries: true },
@@ -892,7 +892,7 @@ export async function failDelivery(
 ) {
   if (!reason?.trim()) badRequest('Failure reason is required');
 
-  return prisma.$transaction(async (tx) => {
+  return transaction(async (tx) => {
     const order = await tx.orders.findUnique({
       where: { id: orderId },
       include: { deliveries: true },
@@ -985,10 +985,13 @@ export type ReturnOrderInput = {
 export async function returnOrder(orderId: number, input: ReturnOrderInput, actor: Actor) {
   if (!input.reason?.trim()) badRequest('Return reason is required');
 
-  return prisma.$transaction(async (tx) => {
+  return transaction(async (tx) => {
     const order = await tx.orders.findUnique({
       where: { id: orderId },
-      include: { order_items: true, deliveries: true },
+      include: {
+        order_items: { include: { product_variants: { include: { products: true } } } },
+        deliveries: true,
+      },
     });
     if (!order) notFound('Order not found');
 
@@ -1042,6 +1045,14 @@ export async function returnOrder(orderId: number, input: ReturnOrderInput, acto
         : accounts.cash;
     const cost = restock ? money(order.cost_total) : ZERO;
 
+    // Reverse COGS into the account it originally came from: the supplier we owe
+    // when the product was sourced, otherwise company cash.
+    const supplierId =
+      order.order_items
+        .map((item) => item.product_variants?.products?.supplier_id ?? null)
+        .find((id): id is bigint => id !== null) ?? null;
+    const costAccount = supplierId ? accounts.supplier(supplierId) : accounts.cash;
+
     if (refund.gt(ZERO) || !cost.isZero()) {
       await postLedger(tx, {
         refType: 'order',
@@ -1050,7 +1061,7 @@ export async function returnOrder(orderId: number, input: ReturnOrderInput, acto
           total: refund,
           cost,
           refundAccount,
-          costAccount: accounts.cash,
+          costAccount,
         }),
         note: `Order ${order.order_number ?? order.id} returned — ${input.reason.trim()}`,
       });

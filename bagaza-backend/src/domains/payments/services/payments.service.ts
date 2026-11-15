@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { Prisma } from '@prisma/client';
-import { prisma } from '../../../core/database/index.js';
+import { prisma, transaction } from '../../../core/database/index.js';
 import { badRequest, conflict, notFound } from '../../../core/http/route-utils.js';
 import { isNegative, money, parseMoneyInput, roundMoney, ZERO } from '../../../core/utils/money.js';
 import { accounts, orderPostings, postLedger } from '../../finance/services/ledger.service.js';
@@ -36,7 +36,7 @@ export type CreateIntentInput = {
 };
 
 export async function createPaymentIntent(orderId: number, input: CreateIntentInput, actor: Actor) {
-  return prisma.$transaction(async (tx) => {
+  return transaction(async (tx) => {
     const order = await tx.orders.findUnique({ where: { id: orderId } });
     if (!order) notFound('Order not found');
     if (order.status === 'cancelled' || order.status === 'returned') {
@@ -100,7 +100,7 @@ export async function markIntentPaid(
   reference: string,
   input: { paidAt?: Date | null; payload?: Prisma.InputJsonValue | null; proofUrl?: string | null } = {},
 ) {
-  return prisma.$transaction(async (tx) => {
+  return transaction(async (tx) => {
     const intent = await tx.payment_intents.findUnique({ where: { reference } });
     if (!intent) notFound(`Payment intent ${reference} not found`);
 
