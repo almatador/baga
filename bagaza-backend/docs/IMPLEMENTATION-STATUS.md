@@ -1,6 +1,6 @@
 # BAGAZA — Implementation Status
 
-Last updated: 2026-11-14
+Last updated: 2026-11-15
 
 This file is the honest scoreboard: what is **done and verified**, what is
 **built but not yet proven**, and what is **not started**.
@@ -9,15 +9,21 @@ This file is the honest scoreboard: what is **done and verified**, what is
 
 ## 1. Where we are
 
-The backend now runs the complete vertical slice of the business:
+The backend plus the admin SPA now run the full operating loop:
 
-> publish a product → receive an order from WhatsApp → approve → reserve stock →
-> prepare → assign a courier → deliver with cash collection → post the ledger →
-> settle the courier's cash.
+> publish a product → receive an order from WhatsApp (DM or group) → ask for the
+> missing colour/size → ask for the address → approve → reserve stock → prepare →
+> assign a courier → deliver with cash collection → post the ledger → settle the
+> courier → accept a return (refund + restock) → export the books.
 
-Everything above is exercised end-to-end against the **real database** by
-`scripts/smoke-commerce.ts` (36 checks, all passing) and by 135 automated
-unit/route tests (`npx vitest run`). `npm run build` is clean.
+Verification on 2026-11-15:
+
+- `npm run build` — clean.
+- `npx vitest run` — **147 tests green** (7 files).
+- `npx tsx scripts/smoke-commerce.ts <password>` — **62 checks green** against the
+  real database, including conversational intake, idempotency, returns, payment
+  intents, notifications, image upload, CSV exports, metrics and distribution caps.
+- `npx tsx scripts/smoke-admin.ts <password>` — SPA + auth + metrics served.
 
 ---
 
@@ -25,89 +31,99 @@ unit/route tests (`npx vitest run`). `npm run build` is clean.
 
 ### 2.1 Foundation
 
-- [x] Repository cleaned: 426 dead files removed (empty JS/TS stubs, backups,
-      duplicated schema, `dist`, `coverage`).
-- [x] Legacy schema frozen in migration `20261114000000_baseline`.
-- [x] Commerce/auth schema added in `20261114010000_auth_and_commerce_core`
-      (55 Prisma models total, **zero DROP statements**).
+- [x] Repository cleaned: 426 dead files removed.
+- [x] Migrations, additive only, **zero DROP**:
+      `20261114000000_baseline`, `20261114010000_auth_and_commerce_core`,
+      `20261115000000_operations_extensions`.
 - [x] Applied to the production database; `prisma generate` clean.
 - [x] Rotated `JWT_SECRET`; removed `.env.development` / `.env.production`.
-- [x] Backup artefacts: `backups/db-snapshot-2026-11.sql`, JSON snapshots,
-      archived reference schema in `docs/archive/`.
+- [x] Backup artefacts in `backups/`, reference schema in `docs/archive/`.
 
 ### 2.2 Auth & security
 
-- [x] `auth_users`, `auth_roles`, `auth_permissions`, `auth_sessions`, audit logs.
+- [x] Users, roles, permissions, sessions, audit logs.
 - [x] Access token (15 min) + rotating refresh token (30 days, hashed at rest).
 - [x] 5 failed logins → 15-minute lock.
 - [x] Password change / deactivation revokes active sessions.
-- [x] One query validates session + user status per request (latency fix).
-- [x] 51 permissions, route→permission map covered by `tests/route-permissions.test.ts`.
-- [x] Agent portal identity always comes from the token, never from the body/URL.
+- [x] **56 permissions**; route→permission map tested by `tests/route-permissions.test.ts`.
+- [x] Public payment webhooks are **outside** the authenticated tree and verify an
+      HMAC-SHA256 of the raw body in constant time.
+- [x] Uploads are validated by magic bytes (JPEG/PNG/WebP), not by `Content-Type`.
 - [x] Rate limiting, Helmet, CORS registered in `src/app.ts`.
 
-### 2.3 Catalog & stock
+### 2.3 Catalog, stock & media
 
 - [x] Products with code, brand, material, status, promotional price.
-- [x] Variants (colour + size) with unique SKU generation, buy/sell price.
-- [x] Stock movements ledger (`stock_movements`) for receive / adjust / reserve /
-      release / sale / return / damage.
-- [x] `SELECT … FOR UPDATE` on the variant row; guarded atomic updates.
-- [x] Publish text always contains the product code; single renderer shared by
-      preview and distribution (`publish.service.ts`).
-- [x] Inventory endpoints for variant stock and movement history.
+- [x] Variants (colour + size) with unique SKU generation.
+- [x] Stock movements ledger (`reserve` / `release` / `sale` / `return_in` / …).
+- [x] `SELECT … FOR UPDATE` on the variant row.
+- [x] Publish text always contains the product code (single renderer).
+- [x] **Image upload** (`POST /products/:id/images/upload`, multipart) with
+      `@fastify/multipart`, disk storage under `UPLOAD_DIR`, served at `/uploads`,
+      absolute URLs through `PUBLIC_BASE_URL`; deleting a row deletes the file.
+- [x] Uploaded images are automatically included in the WhatsApp broadcast.
 
 ### 2.4 Orders
 
-- [x] `orders` + `order_items` with price snapshots (cost, sell, total).
-- [x] Four independent state axes: `status`, `payment_status`,
-      `supplier_status`, `deliveries.status`.
-- [x] Explicit transition table; illegal jumps → `409 INVALID_STATUS_TRANSITION`.
-- [x] `order_status_history` written for every transition, with actor + reason.
-- [x] Legacy `product_id` / `quantity` / `total_price` kept in sync from the
-      first item (dual-write, backward compatible).
-- [x] Approve → reserve stock + open customer receivable.
-- [x] Cancel → release reservation exactly once (idempotent).
-- [x] Supplier confirmation endpoints (`supplier-request` / `supplier-response`).
+- [x] `orders` + `order_items` with price snapshots.
+- [x] Four independent state axes; explicit transition table; history rows.
+- [x] Legacy columns mirrored from item #1.
+- [x] Approve → reserve; cancel → release; deliver → sale.
+- [x] **Compare-and-set** on approve / cancel / advance / dispatch / deliver /
+      fail / supplier-response: concurrent requests lose cleanly with `409`.
+- [x] **Idempotency-Key** on `POST /orders` (unique index + replay → `200`).
+- [x] Supplier confirmation endpoints.
+- [x] **Returns** (`POST /orders/:id/return`): delivered → returned, optional
+      restock (`return_in`), refund posting, `order_returns` audit row.
+      Repeated returns are rejected with `409`.
 
-### 2.5 Money & couriers
+### 2.5 Money, payments & couriers
 
-- [x] All money is `DECIMAL(10,2)` + `Prisma.Decimal`; `Number()` is banned in
-      money paths (enforced by `tests/commerce-core.test.ts`).
-- [x] Ledger (`ledger_entries`) is the only source of third-party balances:
-      customer receivables, supplier payables, courier cash.
-- [x] Revenue and cost come from order item snapshots, not from the ledger.
-- [x] COD: delivery collects cash and debits `agent_cash:<id>`.
-- [x] Settlements are capped by the courier's ledger balance; over-settlement is
-      rejected with `409`.
+- [x] All money is `DECIMAL(10,2)` + `Prisma.Decimal`.
+- [x] Ledger for third-party balances; revenue/cost from snapshots.
+- [x] COD collection and courier settlements (over-settlement → `409`).
+- [x] **Payment intents** (`payment_intents`) for prepaid money:
+      create → pending, provider-agnostic (`instapay`, `vodafone_cash`, `fawry`,
+      `paymob`, `stripe`, `manual`), manual confirmation or signed webhook.
+      Marking paid is compare-and-set and posts cash exactly once.
+- [x] **Webhook** `POST /webhooks/payments/:provider` with HMAC verification,
+      idempotent replay, `paid` / `failed` handling.
+- [x] **CSV exports** with UTF-8 BOM and formula-injection protection:
+      `/finance/export/orders.csv`, `/ledger.csv`, `/returns.csv`.
 - [x] Dashboards: `/dashboard/summary`, `/finance/balances`, `/analytics/summary`.
-- [x] Courier management: list/create/update agents, reassign a delivery.
-- [x] Agent portal: own orders only, summary, pickup, delivered, failed.
 
 ### 2.6 WhatsApp
 
-- [x] Transport-agnostic inbound handler (`inbound.service.ts`):
-      idempotency via `whatsapp_events.wa_message_id`, phone normalisation,
-      intake, customer confirmation, outbound logging.
-- [x] Deterministic intake v0 (`intake.parser.ts`, pure, no LLM):
-      code + colour + size matching, Arabic orthography folding, Arabic-Indic
-      digits, quantity parsing, asks for missing fields instead of guessing.
-- [x] **Price is never read from the customer message.**
+- [x] Transport-agnostic inbound handler, idempotent by `wa_message_id`.
+- [x] Deterministic intake (no LLM); price never read from the message.
+- [x] **Multi-turn conversations** (`whatsapp_conversations`, keyed by phone,
+      30-minute TTL):
+      asks for the missing colour/size using the real catalog options, asks for
+      the address before creating a DM order, accepts a new order while waiting,
+      honours “إلغاء”, and never turns a pricing question into an order.
+- [x] Group messages create the order immediately and promise a private follow-up;
+      DMs collect the address first.
 - [x] `POST /whatsapp/simulate` runs the exact production code path.
-- [x] `POST /orders/intake` for manual/API intake (201 / 200 needs_info / 422 ignored).
-- [x] Baileys worker (`scripts/whatsapp-worker.ts`) with QR flow, reconnect,
-      session status persisted in `whatsapp_sessions`, mock transport.
-- [x] Group broadcast queue: leases, retries with backoff, per-target circuit
-      breaker, daily idempotency, `GET /distribution/queue`.
+- [x] Baileys worker with QR flow, reconnect, mock transport.
+- [x] Broadcast queue: leases, retries, circuit breaker, per-target
+      `daily_cap` / `cooldown_seconds` / `rate_limit_per_min` with explicit
+      `skipped` reasons and `nextRunAt`.
 
-### 2.7 Operations
+### 2.7 Operations & UI
 
-- [x] `GET /health` performs a real `SELECT 1` and reports `degraded` without
-      leaking connection details.
-- [x] `docs/RUNBOOK.md` — install, migrate, seed, run, test, WhatsApp, incidents.
-- [x] `docs/PRD-vertical-slice.md` — endpoint contract.
-- [x] `docs/GAP-ANALYSIS.md` — gap inventory and blockers.
-- [x] Seed is idempotent; admin password is never silently overwritten.
+- [x] `GET /health` real DB check; `GET /metrics` Prometheus text (optional bearer token).
+- [x] Admin notifications (`admin_notifications`) emitted on new order, return,
+      delivery failure and supplier problem; list / unread count / mark read.
+      The SPA polls the unread badge every 30 seconds.
+- [x] **Admin SPA** (`/admin/`): Arabic RTL, login, dashboard, orders (filters,
+      details, approve/cancel/advance/assign/dispatch/return, payment intents),
+      products (search, publish preview, image upload), notifications, finance
+      (balances, ledger, CSV downloads), WhatsApp simulator + event log.
+- [x] Dockerfile + entrypoint (runs `prisma migrate deploy` on boot), `.dockerignore`.
+- [x] `ecosystem.config.cjs` for PM2 (API + worker).
+- [x] GitHub Actions: CI (install → generate → build → tests) and
+      `release.yml` (Docker image to GHCR on tags).
+- [x] Docs: RUNBOOK, DEPLOYMENT, api, architecture, database.
 
 ---
 
@@ -116,26 +132,22 @@ unit/route tests (`npx vitest run`). `npm run build` is clean.
 | Area | Status | What is missing |
 | --- | --- | --- |
 | Baileys transport | Code complete, **never connected** | `npm i @whiskeysockets/baileys`, one QR scan on the bot phone, a real inbound message |
-| Supplier confirmation | Endpoints + statuses implemented | Not covered by the smoke script yet; business flow needs a real supplier |
-| Prepaid flow | `payment_status = prepaid` modelled and approvable | No payment gateway / receipt upload; admin marks it manually |
-| Media on publish | Image URLs are stored and sent | No upload/CDN endpoint; images must already have a public URL |
-| Circuit breaker | Implemented | Only exercised in code review, not yet by a failing real group |
+| Payment providers | Provider-agnostic intents + signed webhook | Real merchant credentials and provider-specific payload mapping |
+| Supplier confirmation | Endpoints + statuses + notifications | Not exercised against a real supplier |
+| Circuit breaker | Implemented | Not yet tripped by a failing real group |
+| Frontend | Admin SPA complete | No customer-facing storefront (one-store WhatsApp business) |
+| Automated backups | Manual scripts | A scheduled job owned by the hosting account |
 
 ---
 
-## 4. Not started
+## 4. Deliberately not built
 
-- **Frontend / admin UI.** The API is complete enough to build against; no screens exist.
-- **Customer-facing WhatsApp flows beyond ordering** (order status, address
-  capture, returns). Intake only creates the order; address is collected by a human.
-- **LLM assistance.** Intentionally absent from the order path. Could later be
-  added as a *fallback* that only proposes a match; the deterministic parser
-  stays authoritative.
-- **Payments integration** (cards/wallets). COD and prepaid-by-transfer only.
-- **Multi-store / SaaS.** Explicitly out of scope: one store, no `store_id`.
-- **Returns workflow beyond the `returned` status** (restock + refund posting).
-- **Observability**: no metrics/tracing backend; logs only.
-- **Automated DB backups.** Manual `scripts/snapshot-data.mjs` only.
+- **LLM in the order path.** The parser stays deterministic; an LLM could only
+  propose a match later.
+- **Multi-store / SaaS.** One store, no `store_id`.
+- **Customer status bot beyond ordering.** The bot answers, clarifies and cancels;
+  order-status questions are still handled by the team.
+- **Full double-entry accounting.** The ledger tracks third-party balances only.
 
 ---
 
@@ -149,8 +161,11 @@ unit/route tests (`npx vitest run`). `npm run build` is clean.
 6. The publish message always contains the product code.
 7. Intake never trusts a price from the message and never guesses colour/size.
 8. Couriers can only touch their own deliveries; identity comes from the token.
-9. Idempotency: `whatsapp_events.wa_message_id` and distribution idempotency keys.
-10. `npx vitest run`, `npm run build` and `smoke-commerce.ts` stay green.
+9. Idempotency: `wa_message_id`, `orders.idempotency_key`, payment intent status,
+   distribution idempotency keys.
+10. Payment webhooks must verify the HMAC before touching money.
+11. `npx vitest run`, `npm run build`, `smoke-commerce.ts` and `smoke-admin.ts`
+    stay green.
 
 ---
 
@@ -162,16 +177,19 @@ npm run build
 npx vitest run
 npx tsx scripts/smoke-auth.ts
 npx tsx scripts/smoke-commerce.ts <admin-password>
+npx tsx scripts/smoke-admin.ts <admin-password>
 ```
-
-Expected: build silent, 135 tests green, smoke scripts print `Vertical slice passed.`
 
 ---
 
 ## 7. What the owner needs to do
 
-1. Change the initial admin password (printed once by `npm run db:seed`).
-2. Install Baileys and scan the QR with the dedicated bot number.
-3. Add the real WhatsApp group JIDs as `platform_targets` (`active = 1`).
-4. Provide public image URLs for products (until an upload endpoint exists).
-5. Decide the first real supplier contact so the supplier-confirmation flow can go live.
+1. Change the initial admin password.
+2. Install Baileys (`npm i @whiskeysockets/baileys`) and scan the QR with the bot
+   number; set `WHATSAPP_TRANSPORT=baileys`.
+3. Add the real WhatsApp group JIDs as `platform_targets` (`active = 1`) and set
+   each target's caps (`daily_cap`, `cooldown_seconds`, `rate_limit_per_min`).
+4. Set `PUBLIC_BASE_URL` so uploaded images get absolute URLs in WhatsApp.
+5. Provide payment provider credentials + `PAYMENT_WEBHOOK_SECRET`, and point the
+   provider webhook at `POST /webhooks/payments/<provider>`.
+6. Open `/admin/` and confirm the SPA loads behind the real domain/HTTPS.

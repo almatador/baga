@@ -63,6 +63,7 @@ Two migrations exist:
 | --- | --- |
 | `20261114000000_baseline` | freezes the legacy 37-table schema |
 | `20261114010000_auth_and_commerce_core` | adds auth, variants, order items, history, deliveries, settlements, ledger, WhatsApp tables |
+| `20261115000000_operations_extensions` | adds conversation state, notifications, returns, payment intents, order idempotency |
 
 **Policy:** never edit an applied migration. Add a new one. No `DROP` without a
 written backup and explicit approval.
@@ -75,7 +76,7 @@ npm run db:seed
 
 Creates:
 
-- 51 permissions (`src/core/security/permissions.ts` is the source of truth)
+- 56 permissions (`src/core/security/permissions.ts` is the source of truth)
 - roles `admin` and `delivery_agent`
 - the first `admin` user, **only if it does not exist**
 
@@ -122,12 +123,19 @@ connection limit.
 
 Swagger UI is registered by `registerSwagger` (see `src/core/plugins/swagger.ts`).
 
+The admin SPA is served by the same process:
+
+- `http://localhost:3000/` → redirects to `/admin/`
+- `http://localhost:3000/admin/` → login + operations centre
+- `http://localhost:3000/uploads/…` → uploaded product images
+- `http://localhost:3000/metrics` → Prometheus text (bearer token if `METRICS_TOKEN` is set)
+
 ---
 
 ## 5. Tests
 
 ```powershell
-npx vitest run          # 135 unit/route tests, no database required
+npx vitest run          # 147 unit/route tests, no database required
 npm run build           # type-check must stay clean
 ```
 
@@ -136,15 +144,23 @@ End-to-end against the real database (creates and removes its own records):
 ```powershell
 npx tsx scripts/smoke-auth.ts
 npx tsx scripts/smoke-commerce.ts <admin-password>
+npx tsx scripts/smoke-admin.ts <admin-password>
 ```
 
 `smoke-commerce.ts` proves, in order:
 
-product → variant → SKU → publish (with product code) → WhatsApp simulate →
-idempotent replay → deterministic intake → manual order → approval + reservation →
-receivable ledger → preparing → ready → assign → dispatch → agent delivery →
-reservation converted to sale → agent cash → over-settlement rejected →
-settlement → group broadcast → worker drains queue.
+product → variant → SKU → publish (with product code) → DM intake asks for the
+address → idempotent replay → address answer creates the order → group intake
+creates immediately → cancel message → deterministic intake → manual order →
+idempotency-key replay → approval + reservation → receivable ledger → preparing →
+ready → assign → dispatch → agent delivery → reservation converted to sale →
+agent cash → over-settlement rejected → settlement → return (refund + restock) →
+double-return rejected → payment intent → mark paid once → unsigned webhook
+rejected → notifications → CSV exports → image upload / static serving / delete →
+metrics → group broadcast → worker drains queue → daily cap skips a second post.
+
+`smoke-admin.ts` proves `/admin/` and its assets are served, login works, and
+`/metrics` responds.
 
 It cleans up everything it created, in `finally`, even when a check fails.
 
@@ -233,8 +249,17 @@ All routes except `/auth/*` and `/health` require
 | Agent marks delivered | `POST /agent/orders/:id/delivered {collected_amount}` |
 | Agent marks failed | `POST /agent/orders/:id/failed {reason}` |
 | Cash handover | `POST /settlements {agent_id, amount}` |
+| Return a delivered order | `POST /orders/:id/return {reason, restock, refund_source}` |
+| Return history | `GET /orders/:id/returns` |
+| Upload a product image | `POST /products/:id/images/upload` (multipart: `file`, optional `color`) |
+| Create a prepaid intent | `POST /payments/orders/:id/intents {provider, amount}` |
+| Confirm a prepaid intent | `POST /payments/intents/:reference/paid` |
+| Payment webhook | `POST /webhooks/payments/:provider` (HMAC `x-bagaza-signature`) |
+| Notifications | `GET /notifications`, `POST /notifications/:id/read` |
+| Export orders / ledger / returns | `GET /finance/export/{orders,ledger,returns}.csv` |
 | Money overview | `GET /finance/balances` |
 | Operations landing page | `GET /dashboard/summary` |
+| Availability & latency | `GET /health`, `GET /metrics` |
 | Queue health | `GET /distribution/queue` |
 | Broadcast a product | `POST /distribution/broadcast {product_id, target_ids}` |
 
@@ -243,8 +268,8 @@ All routes except `/auth/*` and `/health` require
 | Axis | Values |
 | --- | --- |
 | `orders.status` | `draft → awaiting_supplier → awaiting_admin → confirmed → preparing → ready → out_for_delivery → delivered` (plus `cancelled`, `returned`) |
-| `orders.payment_status` | `unpaid`, `prepaid`, `cod_pending`, `paid`, `refunded` |
-| `orders.supplier_status` | `not_required`, `pending`, `confirmed`, `rejected` |
+| `orders.payment_status` | `unpaid`, `cod_pending`, `paid`, `refunded` (`prepaid` is a `payment_method`, not a status) |
+| `orders.supplier_status` | `not_required`, `pending`, `available`, `available_low_qty`, `unavailable`, `price_changed`, `timeout` |
 | `deliveries.status` | `assigned`, `picked_up`, `out_for_delivery`, `delivered`, `failed`, `rescheduled` |
 
 Stock is reserved on **approval**, converted to a sale on **delivery**, and
@@ -263,6 +288,13 @@ released on **cancel**. Pricing is manual and fixed; money is always
 - Target-level circuit breaker: 5 consecutive failures pause that target for
   30 minutes (`platform_targets.circuit_open_until`).
 - Inactive targets are skipped at enqueue time and their jobs are cancelled.
+- `platform_targets.daily_cap` skips extra broadcasts at enqueue
+  (`skipped[].reason = "daily_cap_reached"` with `nextRunAt`) and defers jobs at
+  send time.
+- `platform_targets.cooldown_seconds` pushes the next run past the cooldown;
+  `rate_limit_per_min` defers a job for one minute when the target is saturated.
+- The broadcast response returns `queued` and `skipped[]`, so the UI can explain
+  exactly why a group was not posted to.
 
 Adding a group: insert a `platform_targets` row with
 `platform = 'wa_group'`, `external_id = '<group-jid>@g.us'`, `active = 1`.
@@ -312,10 +344,24 @@ Existing artefacts: `backups/db-snapshot-2026-11.sql` and JSON snapshots in
 | Publish message has no code | product has no `code` yet | the endpoint assigns `BGZ-P<id>`; pass `code` to choose one |
 | Worker says dependency missing | Baileys not installed | `npm i @whiskeysockets/baileys` or use `WHATSAPP_TRANSPORT=mock` |
 | QR never appears | `WHATSAPP_TRANSPORT=mock` | set it to `baileys` |
+| Webhook `401 INVALID_SIGNATURE` | body was re-serialised or wrong secret | sign the exact raw bytes with `PAYMENT_WEBHOOK_SECRET` |
+| Webhook `503 WEBHOOK_NOT_CONFIGURED` | secret unset | set `PAYMENT_WEBHOOK_SECRET` (≥ 16 chars) |
+| Upload `400 Unsupported image` | file is not JPEG/PNG/WebP bytes | re-export the image; the check reads magic bytes |
+| Upload `413` | file larger than `MAX_UPLOAD_MB` | raise the limit or resize the image |
+| `/admin/` → `404` | `public/admin` missing (e.g. bad Docker context) | rebuild the image / restore the folder |
+| `/metrics` → `401` | `METRICS_TOKEN` is set | send `Authorization: Bearer <token>` |
+| Return `409` | order is not `delivered` or already returned | returns only apply to delivered orders |
 
 ---
 
-## 12. ملخص عربي سريع
+## 12. Deployment
+
+See `docs/DEPLOYMENT.md` for Docker, PM2, Nginx, GitHub Actions, webhooks,
+uploads, health/metrics scraping and the post-deploy checklist.
+
+---
+
+## 13. ملخص عربي سريع
 
 1. `npm install` ثم انسخ `.env.example` إلى `.env` واضبط `DATABASE_URL` و`JWT_SECRET`.
 2. `npx prisma migrate deploy` ثم `npm run db:seed` (يطبع باسورد الأدمن مرة واحدة).
@@ -325,3 +371,8 @@ Existing artefacts: `backups/db-snapshot-2026-11.sql` and JSON snapshots in
    `npx tsx scripts/whatsapp-worker.ts` وامسح الـ QR من رقم البوت مرة واحدة.
    للتجربة بدون واتساب: `WHATSAPP_TRANSPORT=mock` + `POST /whatsapp/simulate`.
 6. غيّر باسورد الأدمن بعد أول دخول. لا ترفع `.env` ولا مجلد الجلسة على git.
+7. واجهة الإدارة جاهزة على `http://localhost:3000/admin/` (عربي RTL): طلبات،
+   اعتماد/إلغاء/مرتجعات، منتجات ورفع صور، إشعارات، مالية وتصدير CSV، ومحاكاة واتساب.
+8. للتحقق من الواجهة: `npx tsx scripts/smoke-admin.ts <باسورد-الأدمن>`.
+9. النشر: راجع `docs/DEPLOYMENT.md` (Docker أو PM2)، واضبط `PUBLIC_BASE_URL`
+   و`PAYMENT_WEBHOOK_SECRET` و`METRICS_TOKEN` عند الحاجة.
