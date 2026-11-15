@@ -44,7 +44,7 @@ async function login(login: string, pass: string) {
   return { authorization: `Bearer ${body.data.accessToken}` };
 }
 
-async function cleanup() {
+async function cleanupOnce() {
   // Scope is deliberately narrow: only records owned by this smoke run.
   const customers = await prisma.customers.findMany({ where: { phone: CUSTOMER_PHONE } });
   const customerIds = customers.map((customer) => customer.id);
@@ -127,6 +127,28 @@ async function cleanup() {
     await prisma.product_variants.deleteMany({ where: { product_id: product.id } });
     await prisma.product_images.deleteMany({ where: { product_id: product.id } });
     await prisma.products.delete({ where: { id: product.id } });
+  }
+}
+
+/**
+ * Cleanup must never hide the test results: on a managed database a connection
+ * can drop mid-run, and a stack trace from `finally` would bury the scoreboard.
+ */
+async function cleanup() {
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      await cleanupOnce();
+      return;
+    } catch (error) {
+      if (attempt === 3) {
+        console.warn(
+          `Cleanup skipped after ${attempt} attempts:`,
+          error instanceof Error ? error.message : error,
+        );
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1500 * attempt));
+    }
   }
 }
 
@@ -348,6 +370,9 @@ try {
   });
   const order = (orderResponse.json() as { data?: { id: number; status: string; total_price: string } })
     .data;
+  if (!order) {
+    console.log('POST /orders failed:', orderResponse.statusCode, orderResponse.body);
+  }
   check(
     'POST /orders → awaiting_admin with correct total',
     orderResponse.statusCode === 201 &&
@@ -823,6 +848,13 @@ try {
       cappedBody.data?.skipped?.[0]?.reason === 'daily_cap_reached' &&
       Boolean(cappedBody.data?.skipped?.[0]?.nextRunAt),
     `${cappedBody.data?.queued} / ${cappedBody.data?.skipped?.[0]?.reason ?? '?'}`,
+  );
+} catch (error) {
+  // A crashed scenario must still print the checks that already ran, plus the reason.
+  check(
+    'scenario ran to completion without throwing',
+    false,
+    error instanceof Error ? error.message.replace(/\s+/g, ' ').slice(0, 160) : String(error),
   );
 } finally {
   await cleanup();

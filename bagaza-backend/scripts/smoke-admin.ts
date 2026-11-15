@@ -53,6 +53,12 @@ try {
 
   const metrics = await app.inject({ method: 'GET', url: '/metrics' });
   check('GET /metrics → prometheus text', metrics.statusCode === 200 && metrics.body.includes('bagaza_'));
+} catch (error) {
+  check(
+    'scenario ran to completion without throwing',
+    false,
+    error instanceof Error ? error.message.replace(/\s+/g, ' ').slice(0, 160) : String(error),
+  );
 } finally {
   await app.close();
   await prisma.$disconnect();
