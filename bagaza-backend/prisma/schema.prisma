@@ -291,6 +291,7 @@ model orders {
   approved_by         BigInt?
   approved_at         DateTime?    @db.DateTime(0)
   legacy_reservation_id Int?       @unique
+  idempotency_key     String?      @unique @db.VarChar(80)
   updated_at          DateTime     @default(now()) @updatedAt @db.DateTime(0)
 
   whatsapp_groups       whatsapp_groups?        @relation(fields: [group_id], references: [id], onUpdate: NoAction, map: "fk_orders_group")
@@ -298,6 +299,8 @@ model orders {
   status_history        order_status_history[]
   supplier_confirmations supplier_confirmations[]
   deliveries            deliveries?
+  returns               order_returns[]
+  payment_intents       payment_intents[]
 
   @@index([status], map: "idx_orders_status")
   @@index([payment_status], map: "idx_orders_payment_status")
@@ -1022,3 +1025,62 @@ model whatsapp_events {
   @@index([created_at], map: "idx_wa_events_created")
 }
 
+
+model whatsapp_conversations {
+  id         Int       @id @default(autoincrement())
+  phone      String    @unique @db.VarChar(20)
+  chat_jid   String    @db.VarChar(100)
+  stage      String    @default("idle") @db.VarChar(30)
+  draft_json Json?
+  expires_at DateTime? @db.DateTime(0)
+  updated_at DateTime  @default(now()) @updatedAt @db.DateTime(0)
+
+  @@index([expires_at], map: "idx_wa_conversation_expiry")
+}
+
+model admin_notifications {
+  id         BigInt    @id @default(autoincrement())
+  type       String    @db.VarChar(40)
+  title      String    @db.VarChar(200)
+  body       String?   @db.Text
+  ref_type   String?   @db.VarChar(30)
+  ref_id     String?   @db.VarChar(40)
+  read_at    DateTime? @db.DateTime(0)
+  created_at DateTime  @default(now()) @db.DateTime(0)
+
+  @@index([read_at, created_at], map: "idx_admin_notifications_unread")
+}
+
+model order_returns {
+  id            Int      @id @default(autoincrement())
+  order_id      Int
+  reason        String   @db.VarChar(500)
+  restocked     Boolean  @default(true)
+  refund_amount Decimal  @default(0) @db.Decimal(10, 2)
+  refund_source String   @default("agent") @db.VarChar(20)
+  actor_type    String   @db.VarChar(20)
+  actor_id      BigInt?
+  created_at    DateTime @default(now()) @db.DateTime(0)
+
+  orders orders @relation(fields: [order_id], references: [id], onDelete: Cascade, map: "fk_order_returns_order")
+
+  @@index([order_id], map: "idx_order_returns_order")
+}
+
+model payment_intents {
+  id           BigInt    @id @default(autoincrement())
+  order_id     Int
+  provider     String    @db.VarChar(30)
+  reference    String    @unique @db.VarChar(80)
+  amount       Decimal   @db.Decimal(10, 2)
+  status       String    @default("pending") @db.VarChar(20)
+  proof_url    String?   @db.VarChar(500)
+  payload_json Json?
+  paid_at      DateTime? @db.DateTime(0)
+  created_at   DateTime  @default(now()) @db.DateTime(0)
+  updated_at   DateTime  @default(now()) @updatedAt @db.DateTime(0)
+
+  orders orders @relation(fields: [order_id], references: [id], onDelete: Cascade, map: "fk_payment_order")
+
+  @@index([order_id], map: "idx_payment_order")
+}
