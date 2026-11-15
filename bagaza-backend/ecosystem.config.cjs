@@ -1,0 +1,37 @@
+module.exports = {
+  apps: [
+    {
+      name: 'bagaza-api',
+      cwd: __dirname,
+      script: 'dist/server.js',
+      instances: 1,
+      exec_mode: 'fork',
+      max_memory_restart: '400M',
+      env: { NODE_ENV: 'production' },
+      out_file: 'logs/api-out.log',
+      error_file: 'logs/api-error.log',
+      merge_logs: true,
+      time: true,
+    },
+    {
+      name: 'bagaza-worker',
+      cwd: __dirname,
+      script: 'node_modules/tsx/dist/cli.mjs',
+      args: 'scripts/whatsapp-worker.ts',
+      instances: 1,
+      exec_mode: 'fork',
+      autorestart: true,
+      max_restarts: 20,
+      restart_delay: 5000,
+      max_memory_restart: '400M',
+      env: {
+        NODE_ENV: 'production',
+        WHATSAPP_TRANSPORT: 'baileys',
+      },
+      out_file: 'logs/worker-out.log',
+      error_file: 'logs/worker-error.log',
+      merge_logs: true,
+      time: true,
+    },
+  ],
+};

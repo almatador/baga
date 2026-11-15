@@ -1,0 +1,15 @@
+node_modules
+dist
+dist-scripts
+coverage
+.git
+.github
+.env
+.env.*
+!.env.example
+uploads
+backups
+*.log
+.wa-session*
+docs
+tests
