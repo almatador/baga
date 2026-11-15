@@ -1,0 +1,11 @@
+* text=auto
+
+# Shell scripts and SQL must stay LF, even when committed from Windows.
+*.sh text eol=lf
+*.sql text eol=lf
+Dockerfile text eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
