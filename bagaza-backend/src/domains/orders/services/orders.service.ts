@@ -6,6 +6,7 @@ import {
   addMoney,
   isNegative,
   money,
+  moneyToString,
   multiplyMoney,
   parseMoneyInput,
   roundMoney,
@@ -24,7 +25,8 @@ import {
   type SupplierStatus,
 } from '../constants/order-state.js';
 import { commitSale, receiveStock, releaseStock, reserveStock } from '../../inventory/services/stock.service.js';
-import { orderPostings, postLedger } from '../../finance/services/ledger.service.js';
+import { accounts, orderPostings, postLedger } from '../../finance/services/ledger.service.js';
+import { notify } from '../../notifications/services/notifications.service.js';
 
 export type Actor = { type: 'admin' | 'system' | 'agent'; id?: bigint | null };
 
@@ -46,6 +48,7 @@ export type CreateOrderInput = {
   discount?: string | number | null;
   address?: string | null;
   note?: string | null;
+  idempotency_key?: string | null;
   items: Array<{ variant_id: number; quantity: number; unit_price?: string | number | null }>;
 };
 
@@ -54,6 +57,10 @@ function parseMoneyOr(value: unknown, fallback: Money = ZERO): Money {
   const parsed = parseMoneyInput(value);
   if (!parsed) badRequest(`Invalid money value: ${String(value)}`);
   return parsed;
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  return error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002';
 }
 
 async function recordHistory(
@@ -116,6 +123,31 @@ async function resolveCustomer(
 export async function createOrder(input: CreateOrderInput, actor: Actor) {
   if (!input.items?.length) badRequest('Order must contain at least one item');
 
+  const key = input.idempotency_key?.trim() || null;
+  if (key) {
+    const existing = await prisma.orders.findUnique({
+      where: { idempotency_key: key },
+      include: ORDER_INCLUDE,
+    });
+    if (existing) return { order: existing, supplierId: null, replayed: true };
+  }
+
+  try {
+    return await createOrderTransaction(input, actor, key);
+  } catch (error) {
+    // Two requests with the same key racing each other: the unique index wins.
+    if (key && isUniqueViolation(error)) {
+      const existing = await prisma.orders.findUnique({
+        where: { idempotency_key: key },
+        include: ORDER_INCLUDE,
+      });
+      if (existing) return { order: existing, supplierId: null, replayed: true };
+    }
+    throw error;
+  }
+}
+
+async function createOrderTransaction(input: CreateOrderInput, actor: Actor, key: string | null) {
   return prisma.$transaction(async (tx) => {
     const customer = await resolveCustomer(tx, input.customer, input.address ?? null);
 
@@ -198,6 +230,7 @@ export async function createOrder(input: CreateOrderInput, actor: Actor) {
         payment_method: input.payment_method ?? 'cod',
         payment_status: 'unpaid',
         supplier_status: supplierStatus,
+        idempotency_key: key,
         subtotal: roundMoney(subtotal),
         shipping_fee: roundMoney(shippingFee),
         discount: roundMoney(discount),
@@ -241,7 +274,18 @@ export async function createOrder(input: CreateOrderInput, actor: Actor) {
       actor,
     });
 
-    return { order, supplierId };
+    await notify(
+      {
+        type: 'order_created',
+        title: `طلب جديد ${orderNumber}`,
+        body: `${customer.name} · ${totalQuantity} قطعة · ${moneyToString(total)} ج.م`,
+        refType: 'order',
+        refId: order.id,
+      },
+      tx,
+    );
+
+    return { order, supplierId, replayed: false };
   });
 }
 
@@ -405,14 +449,17 @@ export async function recordSupplierResponse(
 
     if (status !== nextStatus) assertTransition(status, nextStatus);
 
-    await tx.orders.update({
-      where: { id: orderId },
+    const claimed = await tx.orders.updateMany({
+      where: { id: orderId, status },
       data: {
         status: nextStatus,
         supplier_status: input.response,
         updated_at: new Date(),
       },
     });
+    if (claimed.count !== 1) {
+      conflict('Order status changed while recording the supplier response');
+    }
 
     await recordHistory(tx, {
       orderId,
@@ -429,6 +476,22 @@ export async function recordSupplierResponse(
       actor,
       reason: input.raw_reply ?? undefined,
     });
+
+    if (input.response === 'unavailable' || input.response === 'price_changed') {
+      await notify(
+        {
+          type: input.response === 'unavailable' ? 'supplier_unavailable' : 'system',
+          title: `المورد رد على ${order.order_number ?? order.id}`,
+          body:
+            input.response === 'unavailable'
+              ? 'المنتج غير متوفر لدى المورد'
+              : `السعر اتغير${confirmedPrice ? ` إلى ${moneyToString(confirmedPrice)} ج.م` : ''}`,
+          refType: 'order',
+          refId: order.id,
+        },
+        tx,
+      );
+    }
 
     return tx.orders.findUnique({ where: { id: orderId }, include: ORDER_INCLUDE });
   });
@@ -465,6 +528,26 @@ export async function approveOrder(
     const total = money(order.total_price);
     if (total.lte(ZERO)) badRequest('Order total must be greater than zero');
 
+    const paymentStatus =
+      order.payment_method === 'prepaid' && options.markPrepaidAsPaid
+        ? 'paid'
+        : order.payment_status;
+
+    // Compare-and-set first: two concurrent approvals must not reserve twice.
+    const claimed = await tx.orders.updateMany({
+      where: { id: order.id, status: 'awaiting_admin' },
+      data: {
+        status: 'confirmed',
+        approved_by: actor.id ?? null,
+        approved_at: new Date(),
+        payment_status: paymentStatus,
+        updated_at: new Date(),
+      },
+    });
+    if (claimed.count !== 1) {
+      conflict('Order was already processed by another request');
+    }
+
     let supplierId: bigint | null = null;
 
     for (const item of order.order_items) {
@@ -493,22 +576,6 @@ export async function approveOrder(
         supplierId = supplierId ?? product.supplier_id;
       }
     }
-
-    const paymentStatus =
-      order.payment_method === 'prepaid' && options.markPrepaidAsPaid
-        ? 'paid'
-        : order.payment_status;
-
-    await tx.orders.update({
-      where: { id: order.id },
-      data: {
-        status: 'confirmed',
-        approved_by: actor.id ?? null,
-        approved_at: new Date(),
-        payment_status: paymentStatus,
-        updated_at: new Date(),
-      },
-    });
 
     await postLedger(tx, {
       refType: 'order',
@@ -553,6 +620,15 @@ export async function cancelOrder(orderId: number, reason: string, actor: Actor)
 
     const holding = STOCK_HOLDING_STATUSES.includes(status);
 
+    // Compare-and-set: a cancellation racing a delivery must lose cleanly.
+    const claimed = await tx.orders.updateMany({
+      where: { id: order.id, status },
+      data: { status: 'cancelled', updated_at: new Date() },
+    });
+    if (claimed.count !== 1) {
+      conflict('Order status changed while cancelling — reload and try again');
+    }
+
     if (holding) {
       for (const item of order.order_items) {
         await releaseStock(tx, {
@@ -576,11 +652,6 @@ export async function cancelOrder(orderId: number, reason: string, actor: Actor)
         note: `Order ${order.order_number ?? order.id} cancelled`,
       });
     }
-
-    await tx.orders.update({
-      where: { id: order.id },
-      data: { status: 'cancelled', updated_at: new Date() },
-    });
 
     await recordHistory(tx, {
       orderId: order.id,
@@ -627,10 +698,13 @@ export async function advanceStatus(
 
     assertTransition(current, nextStatus);
 
-    await tx.orders.update({
-      where: { id: orderId },
+    const claimed = await tx.orders.updateMany({
+      where: { id: orderId, status: current },
       data: { status: nextStatus, updated_at: new Date() },
     });
+    if (claimed.count !== 1) {
+      conflict('Order status changed while updating — reload and try again');
+    }
 
     await recordHistory(tx, {
       orderId,
@@ -699,13 +773,17 @@ export async function markPickedUp(orderId: number, agentId: bigint, actor: Acto
 
     assertTransition(status, 'out_for_delivery');
 
+    const claimed = await tx.orders.updateMany({
+      where: { id: orderId, status: 'ready' },
+      data: { status: 'out_for_delivery', updated_at: new Date() },
+    });
+    if (claimed.count !== 1) {
+      conflict('Order status changed while dispatching — reload and try again');
+    }
+
     await tx.deliveries.update({
       where: { order_id: orderId },
       data: { status: 'picked_up' },
-    });
-    await tx.orders.update({
-      where: { id: orderId },
-      data: { status: 'out_for_delivery', updated_at: new Date() },
     });
 
     await recordHistory(tx, {
@@ -750,6 +828,17 @@ export async function deliverOrder(
       badRequest(`Collected amount ${collected.toFixed(2)} exceeds order total ${total.toFixed(2)}`);
     }
 
+    const paymentStatus = collected.gte(total) ? 'paid' : 'cod_pending';
+
+    // Claim the order before touching stock: double delivery must not sell twice.
+    const claimed = await tx.orders.updateMany({
+      where: { id: orderId, status: { in: ['out_for_delivery', 'ready'] } },
+      data: { status: 'delivered', payment_status: paymentStatus, updated_at: new Date() },
+    });
+    if (claimed.count !== 1) {
+      conflict('Order was already delivered or cancelled by another request');
+    }
+
     for (const item of order.order_items) {
       await commitSale(tx, {
         variantId: item.variant_id,
@@ -767,12 +856,6 @@ export async function deliverOrder(
         collected_amount: roundMoney(collected),
         proof_url: input.proof_url ?? null,
       },
-    });
-
-    const paymentStatus = collected.gte(total) ? 'paid' : 'cod_pending';
-    await tx.orders.update({
-      where: { id: orderId },
-      data: { status: 'delivered', payment_status: paymentStatus, updated_at: new Date() },
     });
 
     if (collected.gt(ZERO)) {
@@ -828,11 +911,25 @@ export async function failDelivery(
       data: { status: 'failed', failure_reason: reason.trim() },
     });
 
+    await notify(
+      {
+        type: 'delivery_failed',
+        title: `فشل توصيل ${order.order_number ?? order.id}`,
+        body: reason.trim(),
+        refType: 'order',
+        refId: order.id,
+      },
+      tx,
+    );
+
     if (status === 'out_for_delivery') {
-      await tx.orders.update({
-        where: { id: orderId },
+      const claimed = await tx.orders.updateMany({
+        where: { id: orderId, status: 'out_for_delivery' },
         data: { status: 'ready', updated_at: new Date() },
       });
+      if (claimed.count !== 1) {
+        conflict('Order status changed while reporting the failure — reload and try again');
+      }
       await recordHistory(tx, {
         orderId,
         field: 'status',
@@ -862,6 +959,145 @@ export async function agentOrders(agentId: bigint, status?: string) {
       },
     },
     orderBy: { assigned_at: 'desc' },
+  });
+}
+
+export type ReturnOrderInput = {
+  reason: string;
+  restock?: boolean;
+  refund_amount?: string | number | null;
+  /** Where the money physically goes back from: the courier's cash or the company cash. */
+  refund_source?: 'agent' | 'cash';
+};
+
+/**
+ * Full-order return (customer refuses the parcel or sends it back).
+ *
+ * Delivered orders are the only source: anything earlier is a cancellation, which
+ * releases a reservation instead of restocking a sold unit.
+ *
+ * Steps, all in one transaction:
+ *   1. delivered → returned (compare-and-set so a double return cannot restock twice)
+ *   2. restock every item with a `return_in` movement (optional, e.g. damaged goods)
+ *   3. reverse revenue for the refunded amount and reverse COGS when restocked
+ *   4. write the `order_returns` audit row + status history
+ */
+export async function returnOrder(orderId: number, input: ReturnOrderInput, actor: Actor) {
+  if (!input.reason?.trim()) badRequest('Return reason is required');
+
+  return prisma.$transaction(async (tx) => {
+    const order = await tx.orders.findUnique({
+      where: { id: orderId },
+      include: { order_items: true, deliveries: true },
+    });
+    if (!order) notFound('Order not found');
+
+    const status = order.status as OrderStatus;
+    if (status === 'returned') conflict('Order was already returned');
+    if (status !== 'delivered') {
+      conflict(`Only delivered orders can be returned (current status: "${status}")`);
+    }
+
+    const total = money(order.total_price);
+    const collected =
+      order.deliveries?.collected_amount != null ? money(order.deliveries.collected_amount) : ZERO;
+    const refund = roundMoney(parseMoneyOr(input.refund_amount, collected));
+    if (isNegative(refund)) badRequest('Refund amount cannot be negative');
+    if (refund.gt(total)) {
+      badRequest(`Refund amount ${refund.toFixed(2)} exceeds order total ${total.toFixed(2)}`);
+    }
+
+    const restock = input.restock ?? true;
+    const refundSource: 'agent' | 'cash' =
+      input.refund_source ?? (order.deliveries?.agent_id ? 'agent' : 'cash');
+
+    assertTransition(status, 'returned');
+
+    const claimed = await tx.orders.updateMany({
+      where: { id: orderId, status: 'delivered' },
+      data: {
+        status: 'returned',
+        payment_status: refund.gt(ZERO) ? 'refunded' : order.payment_status,
+        updated_at: new Date(),
+      },
+    });
+    if (claimed.count !== 1) {
+      conflict('Order status changed while processing the return — reload and try again');
+    }
+
+    if (restock) {
+      for (const item of order.order_items) {
+        await restockReturnedItem(tx, {
+          variantId: item.variant_id,
+          quantity: item.quantity,
+          orderId,
+          actor,
+        });
+      }
+    }
+
+    const refundAccount =
+      refundSource === 'agent' && order.deliveries
+        ? accounts.agentCash(order.deliveries.agent_id)
+        : accounts.cash;
+    const cost = restock ? money(order.cost_total) : ZERO;
+
+    if (refund.gt(ZERO) || !cost.isZero()) {
+      await postLedger(tx, {
+        refType: 'order',
+        refId: BigInt(order.id),
+        lines: orderPostings.refunded({
+          total: refund,
+          cost,
+          refundAccount,
+          costAccount: accounts.cash,
+        }),
+        note: `Order ${order.order_number ?? order.id} returned — ${input.reason.trim()}`,
+      });
+    }
+
+    await tx.order_returns.create({
+      data: {
+        order_id: order.id,
+        reason: input.reason.trim(),
+        restocked: restock,
+        refund_amount: refund,
+        refund_source: refundSource,
+        actor_type: actor.type,
+        actor_id: actor.id ?? null,
+      },
+    });
+
+    await notify(
+      {
+        type: 'order_returned',
+        title: `مرتجع ${order.order_number ?? order.id}`,
+        body: `${input.reason.trim()} · استرداد ${moneyToString(refund)} ج.م${
+          restock ? ' · تم إرجاع المخزون' : ' · بدون إرجاع للمخزون'
+        }`,
+        refType: 'order',
+        refId: order.id,
+      },
+      tx,
+    );
+
+    await recordHistory(tx, {
+      orderId: order.id,
+      field: 'status',
+      from: status,
+      to: 'returned',
+      actor,
+      reason: input.reason.trim(),
+    });
+
+    return tx.orders.findUnique({ where: { id: order.id }, include: ORDER_INCLUDE });
+  });
+}
+
+export async function listOrderReturns(orderId: number) {
+  return prisma.order_returns.findMany({
+    where: { order_id: orderId },
+    orderBy: { created_at: 'desc' },
   });
 }
 

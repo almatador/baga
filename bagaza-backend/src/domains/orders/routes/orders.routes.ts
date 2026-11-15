@@ -9,10 +9,12 @@ import {
   cancelOrder,
   createOrder,
   getOrder,
+  listOrderReturns,
   listOrders,
   markPickedUp,
   recordSupplierResponse,
   requestSupplierConfirmation,
+  returnOrder,
 } from '../services/orders.service.js';
 import { intakeMessage } from '../services/intake.service.js';
 import { ORDER_STATUS, PAYMENT_METHOD, ORDER_SOURCE, SUPPLIER_STATUS } from '../constants/order-state.js';
@@ -36,6 +38,7 @@ const createSchema = z
     discount: z.union([z.string(), z.number()]).optional().nullable(),
     address: z.string().trim().max(500).optional().nullable(),
     note: z.string().trim().max(1000).optional().nullable(),
+    idempotency_key: z.string().trim().min(8).max(80).optional(),
     items: z
       .array(
         z.object({
@@ -69,6 +72,13 @@ const cancelSchema = z.object({
 
 const assignSchema = z.object({
   agent_id: z.coerce.bigint().positive(),
+});
+
+const returnSchema = z.object({
+  reason: z.string().trim().min(3).max(500),
+  restock: z.boolean().optional(),
+  refund_amount: z.union([z.string(), z.number()]).optional().nullable(),
+  refund_source: z.enum(['agent', 'cash']).optional(),
 });
 
 const supplierResponseSchema = z.object({
@@ -108,8 +118,16 @@ export async function registerOrdersRoutes(app: FastifyInstance) {
 
   app.post('/', async (request, reply) => {
     const body = createSchema.parse(request.body);
-    const result = await createOrder(body, actorOf(request));
-    return sendOk(reply, result.order, 201);
+    const headerKey = request.headers['idempotency-key'];
+    const result = await createOrder(
+      {
+        ...body,
+        idempotency_key:
+          body.idempotency_key ?? (typeof headerKey === 'string' ? headerKey : undefined),
+      },
+      actorOf(request),
+    );
+    return sendOk(reply, result.order, result.replayed ? 200 : 201);
   });
 
   /**
@@ -172,6 +190,21 @@ export async function registerOrdersRoutes(app: FastifyInstance) {
     const { id } = idParamSchema.parse(request.params);
     const body = cancelSchema.parse(request.body);
     return sendOk(reply, await cancelOrder(id, body.reason, actorOf(request)));
+  });
+
+  /**
+   * Return a delivered order. Delivered orders cannot be cancelled: the stock was
+   * already sold, so it must come back through this flow (restock + refund).
+   */
+  app.post('/:id/return', async (request, reply) => {
+    const { id } = idParamSchema.parse(request.params);
+    const body = returnSchema.parse(request.body);
+    return sendOk(reply, await returnOrder(id, body, actorOf(request)), 201);
+  });
+
+  app.get('/:id/returns', async (request, reply) => {
+    const { id } = idParamSchema.parse(request.params);
+    return sendOk(reply, await listOrderReturns(id));
   });
 
   app.post('/:id/supplier-request', async (request, reply) => {

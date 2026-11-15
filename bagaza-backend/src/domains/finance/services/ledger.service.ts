@@ -90,6 +90,12 @@ export const orderPostings = {
     { account: accounts.customerReceivable(input.customerId), credit: input.amount },
   ],
 
+  /** Prepaid money lands in company cash before/without a courier. */
+  prepaidReceived: (input: { customerId: number; amount: Money }): LedgerLine[] => [
+    { account: accounts.cash, debit: input.amount },
+    { account: accounts.customerReceivable(input.customerId), credit: input.amount },
+  ],
+
   settled: (input: { agentId: bigint; amount: Money }): LedgerLine[] => [
     { account: accounts.cash, debit: input.amount },
     { account: accounts.agentCash(input.agentId), credit: input.amount },
@@ -110,6 +116,28 @@ export const orderPostings = {
         account: input.supplierId ? accounts.supplier(input.supplierId) : accounts.cash,
         debit: input.cost,
       });
+      lines.push({ account: accounts.purchases, credit: input.cost });
+    }
+    return lines;
+  },
+
+  /**
+   * Money going back to the customer after a delivery.
+   * The receivable is already cleared at that point, so the credit lands on the
+   * account the cash actually leaves from: the courier's cash or the company cash.
+   */
+  refunded: (input: {
+    total: Money;
+    cost: Money;
+    refundAccount: string;
+    costAccount?: string;
+  }): LedgerLine[] => {
+    const lines: LedgerLine[] = [
+      { account: accounts.revenue, debit: input.total },
+      { account: input.refundAccount, credit: input.total },
+    ];
+    if (!input.cost.isZero()) {
+      lines.push({ account: input.costAccount ?? accounts.cash, debit: input.cost });
       lines.push({ account: accounts.purchases, credit: input.cost });
     }
     return lines;
