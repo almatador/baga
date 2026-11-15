@@ -35,6 +35,32 @@ const { prisma } = vi.hoisted(() => ({
     order_status_history: {
       create: vi.fn(),
     },
+    admin_notifications: {
+      create: vi.fn(),
+      findMany: vi.fn(),
+      count: vi.fn(),
+      update: vi.fn(),
+      updateMany: vi.fn(),
+    },
+    whatsapp_conversations: {
+      findUnique: vi.fn(),
+      upsert: vi.fn(),
+      deleteMany: vi.fn(),
+    },
+    order_returns: {
+      create: vi.fn(),
+      findMany: vi.fn(),
+    },
+    payment_intents: {
+      create: vi.fn(),
+      findUnique: vi.fn(),
+      findUniqueOrThrow: vi.fn(),
+      update: vi.fn(),
+      updateMany: vi.fn(),
+      findMany: vi.fn(),
+      aggregate: vi.fn(),
+      count: vi.fn(),
+    },
     product_variants: {
       findUnique: vi.fn(),
       findFirst: vi.fn(),

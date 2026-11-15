@@ -55,6 +55,21 @@ async function cleanup() {
   const orderIds = orders.map((order) => order.id);
 
   if (orderIds.length) {
+    const intents = await prisma.payment_intents.findMany({
+      where: { order_id: { in: orderIds } },
+      select: { id: true },
+    });
+    await prisma.ledger_entries.deleteMany({
+      where: {
+        ref_type: 'payment_intent',
+        ref_id: { in: intents.map((row) => row.id) },
+      },
+    });
+    await prisma.payment_intents.deleteMany({ where: { order_id: { in: orderIds } } });
+    await prisma.order_returns.deleteMany({ where: { order_id: { in: orderIds } } });
+    await prisma.admin_notifications.deleteMany({
+      where: { ref_type: 'order', ref_id: { in: orderIds.map((id) => id.toString()) } },
+    });
     await prisma.order_status_history.deleteMany({ where: { order_id: { in: orderIds } } });
     await prisma.deliveries.deleteMany({ where: { order_id: { in: orderIds } } });
     await prisma.ledger_entries.deleteMany({
@@ -64,6 +79,7 @@ async function cleanup() {
     await prisma.orders.deleteMany({ where: { id: { in: orderIds } } });
   }
 
+  await prisma.whatsapp_conversations.deleteMany({ where: { phone: CUSTOMER_PHONE } });
   await prisma.whatsapp_events.deleteMany({ where: { wa_message_id: { startsWith: 'sim-' } } });
   await prisma.whatsapp_messages.deleteMany({ where: { phone: CUSTOMER_PHONE } });
 
@@ -129,6 +145,8 @@ try {
     '/deliveries',
     '/deliveries/agents',
     '/inventory/variants',
+    '/notifications',
+    '/notifications/unread-count',
     '/users',
     '/users/roles',
   ]) {
@@ -179,7 +197,7 @@ try {
       (publishBody.data?.message ?? '').includes(publishBody.data!.code!),
   );
 
-  // ── 2. order → approval ───────────────────────────────────────────────────
+  // ── 2. conversational intake (DM asks for the address first) ───────────────
   const simId = `sim-${Date.now()}`;
   const simulateResponse = await app.inject({
     method: 'POST',
@@ -196,11 +214,12 @@ try {
     data?: { result?: { status?: string }; replies?: Array<{ text: string }> };
   };
   check(
-    'POST /whatsapp/simulate → order created and one reply sent',
+    'DM intake asks for the address before creating the order',
     simulateResponse.statusCode === 200 &&
-      simulateBody.data?.result?.status === 'created' &&
-      simulateBody.data?.replies?.length === 1,
-    `${simulateBody.data?.result?.status} / replies ${simulateBody.data?.replies?.length}`,
+      simulateBody.data?.result?.status === 'awaiting_address' &&
+      simulateBody.data?.replies?.length === 1 &&
+      (simulateBody.data?.replies?.[0]?.text ?? '').includes('عنوان'),
+    `${simulateBody.data?.result?.status} / ${simulateBody.data?.replies?.[0]?.text?.slice(0, 30)}`,
   );
 
   const replayResponse = await app.inject({
@@ -219,6 +238,70 @@ try {
     'replaying the same WhatsApp message id is ignored (idempotent)',
     replayBody.data?.result?.status === 'duplicate',
     replayBody.data?.result?.status ?? '?',
+  );
+
+  const addressResponse = await app.inject({
+    method: 'POST',
+    url: '/whatsapp/simulate',
+    headers: admin,
+    payload: {
+      text: 'القاهرة - مدينة نصر - شارع عباس العقاد - عمارة 12 - الدور 3',
+      chat_jid: '201099998888@s.whatsapp.net',
+      sender_jid: '201099998888@s.whatsapp.net',
+      wa_message_id: `${simId}-address`,
+    },
+  });
+  const addressBody = addressResponse.json() as {
+    data?: { result?: { status?: string; orderId?: number }; replies?: Array<{ text: string }> };
+  };
+  check(
+    'answering with an address creates the order and confirms it',
+    addressResponse.statusCode === 200 &&
+      addressBody.data?.result?.status === 'created' &&
+      Boolean(addressBody.data?.result?.orderId) &&
+      (addressBody.data?.replies?.[0]?.text ?? '').includes('تم تسجيل طلبك'),
+    `${addressBody.data?.result?.status} / id ${addressBody.data?.result?.orderId ?? '?'}`,
+  );
+
+  const groupResponse = await app.inject({
+    method: 'POST',
+    url: '/whatsapp/simulate',
+    headers: admin,
+    payload: {
+      text: `عايزة ${publishBody.data?.code} أسود مقاس 30cm`,
+      chat_jid: '120363000000000000@g.us',
+      sender_jid: '201099998888@s.whatsapp.net',
+      is_group: true,
+      wa_message_id: `${simId}-group`,
+    },
+  });
+  const groupBody = groupResponse.json() as {
+    data?: { result?: { status?: string }; replies?: Array<{ text: string }> };
+  };
+  check(
+    'group intake creates the order immediately and promises a private follow-up',
+    groupResponse.statusCode === 200 &&
+      groupBody.data?.result?.status === 'created' &&
+      (groupBody.data?.replies?.[0]?.text ?? '').includes('على الخاص'),
+    `${groupBody.data?.result?.status} / ${groupBody.data?.replies?.[0]?.text?.slice(0, 40)}`,
+  );
+
+  const cancelResponse = await app.inject({
+    method: 'POST',
+    url: '/whatsapp/simulate',
+    headers: admin,
+    payload: {
+      text: 'الغاء',
+      chat_jid: '201011112222@s.whatsapp.net',
+      sender_jid: '201011112222@s.whatsapp.net',
+      wa_message_id: `${simId}-cancel`,
+    },
+  });
+  const cancelBody = cancelResponse.json() as { data?: { result?: { status?: string } } };
+  check(
+    'a cancel message is acknowledged',
+    cancelBody.data?.result?.status === 'cancelled',
+    cancelBody.data?.result?.status ?? '?',
   );
 
   const intakeResponse = await app.inject({
@@ -271,6 +354,34 @@ try {
       order?.status === 'awaiting_admin' &&
       Number(order?.total_price) === 500,
     `${order?.status ?? '?'} / ${order?.total_price ?? '?'}`,
+  );
+
+  // A retried request with the same Idempotency-Key must not create a second order.
+  const idemKey = `smoke-idem-${Date.now()}`;
+  const idemPayload = {
+    customer: { phone: '01099998888', name: '[SMOKE] عميل' },
+    items: [{ variant_id: variant!.id, quantity: 1 }],
+  };
+  const firstIdem = await app.inject({
+    method: 'POST',
+    url: '/orders',
+    headers: { ...admin, 'idempotency-key': idemKey },
+    payload: idemPayload,
+  });
+  const secondIdem = await app.inject({
+    method: 'POST',
+    url: '/orders',
+    headers: { ...admin, 'idempotency-key': idemKey },
+    payload: idemPayload,
+  });
+  const firstIdemBody = firstIdem.json() as { data?: { id: number } };
+  const secondIdemBody = secondIdem.json() as { data?: { id: number } };
+  check(
+    'duplicate Idempotency-Key replays the same order (201 then 200)',
+    firstIdem.statusCode === 201 &&
+      secondIdem.statusCode === 200 &&
+      firstIdemBody.data?.id === secondIdemBody.data?.id,
+    `${firstIdem.statusCode}/${secondIdem.statusCode} ids ${firstIdemBody.data?.id}/${secondIdemBody.data?.id}`,
   );
 
   const approveResponse = await app.inject({
@@ -410,13 +521,244 @@ try {
     finalBody.data?.agentCash ?? '?',
   );
 
-  // ── 6. group distribution queue ───────────────────────────────────────────
+  // ── 6. returns (delivered → returned, refund + restock) ───────────────────
+  const returnResponse = await app.inject({
+    method: 'POST',
+    url: `/orders/${order!.id}/return`,
+    headers: admin,
+    payload: {
+      reason: 'العميل رفض الاستلام بعد الفتح',
+      restock: true,
+      refund_source: 'cash',
+    },
+  });
+  const returnBody = returnResponse.json() as {
+    data?: { status?: string; payment_status?: string };
+  };
+  check(
+    'POST /orders/:id/return → returned + refunded',
+    returnResponse.statusCode === 201 &&
+      returnBody.data?.status === 'returned' &&
+      returnBody.data?.payment_status === 'refunded',
+    `${returnResponse.statusCode} / ${returnBody.data?.status} / ${returnBody.data?.payment_status}`,
+  );
+
+  const returnedVariant = await prisma.product_variants.findUniqueOrThrow({
+    where: { id: variant!.id },
+  });
+  check(
+    'return restocked the sold units',
+    returnedVariant.stock_qty === 5 && returnedVariant.reserved_qty === 0,
+    `stock=${returnedVariant.stock_qty} reserved=${returnedVariant.reserved_qty}`,
+  );
+
+  const returnsList = await app.inject({
+    method: 'GET',
+    url: `/orders/${order!.id}/returns`,
+    headers: admin,
+  });
+  const returnsBody = returnsList.json() as { data?: Array<{ refund_amount: string; restocked: boolean }> };
+  check(
+    'GET /orders/:id/returns → audit row with refund and restock flag',
+    returnsList.statusCode === 200 &&
+      returnsBody.data?.length === 1 &&
+      Number(returnsBody.data?.[0]?.refund_amount) === 500 &&
+      returnsBody.data?.[0]?.restocked === true,
+    JSON.stringify(returnsBody.data?.[0] ?? {}),
+  );
+
+  const doubleReturn = await app.inject({
+    method: 'POST',
+    url: `/orders/${order!.id}/return`,
+    headers: admin,
+    payload: { reason: 'محاولة تكرار', restock: true },
+  });
+  check('returning an already returned order → 409', doubleReturn.statusCode === 409, String(doubleReturn.statusCode));
+
+  // ── 7. payment intents (prepaid) ──────────────────────────────────────────
+  const intentResponse = await app.inject({
+    method: 'POST',
+    url: `/payments/orders/${firstIdemBody.data!.id}/intents`,
+    headers: admin,
+    payload: { provider: 'instapay', amount: '250' },
+  });
+  const intentBody = intentResponse.json() as {
+    data?: { reference?: string; status?: string; amount?: string };
+  };
+  check(
+    'POST /payments/orders/:id/intents → pending intent',
+    intentResponse.statusCode === 201 &&
+      intentBody.data?.status === 'pending' &&
+      Number(intentBody.data?.amount) === 250,
+    `${intentResponse.statusCode} / ${intentBody.data?.status} / ${intentBody.data?.amount}`,
+  );
+
+  const paidResponse = await app.inject({
+    method: 'POST',
+    url: `/payments/intents/${intentBody.data!.reference}/paid`,
+    headers: admin,
+    payload: { payload: { source: 'smoke' } },
+  });
+  const paidBody = paidResponse.json() as {
+    data?: { replayed?: boolean; order?: { payment_status?: string; paid_total?: string } };
+  };
+  check(
+    'marking the intent paid recognizes the prepayment once',
+    paidResponse.statusCode === 200 &&
+      paidBody.data?.order?.payment_status === 'paid' &&
+      paidBody.data?.order?.paid_total === '250.00',
+    `${paidBody.data?.order?.payment_status} / ${paidBody.data?.order?.paid_total}`,
+  );
+
+  const replayPaid = await app.inject({
+    method: 'POST',
+    url: `/payments/intents/${intentBody.data!.reference}/paid`,
+    headers: admin,
+    payload: {},
+  });
+  const replayPaidBody = replayPaid.json() as { data?: { replayed?: boolean } };
+  check(
+    'replaying the same payment confirmation does not post cash twice',
+    replayPaidBody.data?.replayed === true,
+    String(replayPaidBody.data?.replayed),
+  );
+
+  const webhookResponse = await app.inject({
+    method: 'POST',
+    url: '/webhooks/payments/manual',
+    headers: { 'content-type': 'application/json', 'x-bagaza-signature': 'deadbeef' },
+    payload: JSON.stringify({ reference: intentBody.data!.reference, status: 'paid' }),
+  });
+  check(
+    'unsigned payment webhooks are rejected',
+    webhookResponse.statusCode === 401 || webhookResponse.statusCode === 503,
+    String(webhookResponse.statusCode),
+  );
+
+  // ── 8. notifications ──────────────────────────────────────────────────────
+  const notificationsResponse = await app.inject({
+    method: 'GET',
+    url: '/notifications',
+    headers: admin,
+  });
+  const notificationsBody = notificationsResponse.json() as {
+    data?: { items?: Array<{ type: string }>; unread?: number };
+  };
+  check(
+    'GET /notifications → order events were recorded',
+    notificationsResponse.statusCode === 200 &&
+      (notificationsBody.data?.items?.length ?? 0) > 0 &&
+      (notificationsBody.data?.unread ?? 0) > 0,
+    `items ${notificationsBody.data?.items?.length ?? 0} / unread ${notificationsBody.data?.unread ?? 0}`,
+  );
+
+  const firstNotification = notificationsBody.data?.items?.[0] as { id: string } | undefined;
+  const markOne = await app.inject({
+    method: 'POST',
+    url: `/notifications/${firstNotification?.id}/read`,
+    headers: admin,
+  });
+  const unreadAfter = await app.inject({
+    method: 'GET',
+    url: '/notifications/unread-count',
+    headers: admin,
+  });
+  const unreadAfterBody = unreadAfter.json() as { data?: { unread?: number } };
+  check(
+    'POST /notifications/:id/read marks one notification read',
+    markOne.statusCode === 200 &&
+      unreadAfterBody.data?.unread === (notificationsBody.data?.unread ?? 0) - 1,
+    `${markOne.statusCode} / unread ${unreadAfterBody.data?.unread}`,
+  );
+
+  // ── 9. exports ────────────────────────────────────────────────────────────
+  for (const [url, marker] of [
+    ['/finance/export/orders.csv', 'كود الطلب'],
+    ['/finance/export/ledger.csv', 'الحساب'],
+    ['/finance/export/returns.csv', 'قيمة الاسترداد'],
+  ] as const) {
+    const response = await app.inject({ method: 'GET', url, headers: admin });
+    check(
+      `GET ${url} → CSV with Arabic headers`,
+      response.statusCode === 200 &&
+        (response.headers['content-type'] ?? '').includes('text/csv') &&
+        response.body.includes(marker),
+      `${response.statusCode} / ${response.body.length} bytes`,
+    );
+  }
+
+  // ── 10. product image upload + static serving ─────────────────────────────
+  const png = Buffer.from(
+    '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63fcff1f0003010100' +
+      '18dd8db00000000049454e44ae426082',
+    'hex',
+  );
+  const boundary = '----bagazaSmokeBoundary';
+  const multipartBody = Buffer.concat([
+    Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="color"\r\n\r\nأحمر\r\n` +
+        `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="smoke.png"\r\n` +
+        'Content-Type: image/png\r\n\r\n',
+    ),
+    png,
+    Buffer.from(`\r\n--${boundary}--\r\n`),
+  ]);
+
+  const uploadResponse = await app.inject({
+    method: 'POST',
+    url: `/products/${product!.id}/images/upload`,
+    headers: { ...admin, 'content-type': `multipart/form-data; boundary=${boundary}` },
+    payload: multipartBody,
+  });
+  const uploadBody = uploadResponse.json() as {
+    data?: { id?: number; url?: string; color?: string };
+  };
+  check(
+    'POST /products/:id/images/upload → stored image',
+    uploadResponse.statusCode === 201 &&
+      Boolean(uploadBody.data?.url) &&
+      uploadBody.data?.color === 'أحمر',
+    `${uploadResponse.statusCode} / ${uploadBody.data?.url}`,
+  );
+
+  const filename = uploadBody.data?.url?.split('/').pop() ?? '';
+  const staticResponse = await app.inject({ method: 'GET', url: `/uploads/${filename}` });
+  check(
+    'GET /uploads/:file serves the uploaded image',
+    staticResponse.statusCode === 200 && staticResponse.rawPayload.length === png.length,
+    `${staticResponse.statusCode} / ${staticResponse.rawPayload.length} bytes`,
+  );
+
+  const deleteImage = await app.inject({
+    method: 'DELETE',
+    url: `/products/${product!.id}/images/${uploadBody.data!.id}`,
+    headers: admin,
+  });
+  const afterDelete = await app.inject({ method: 'GET', url: `/uploads/${filename}` });
+  check(
+    'deleting the image removes the row and the file',
+    deleteImage.statusCode === 200 && afterDelete.statusCode === 404,
+    `${deleteImage.statusCode} / ${afterDelete.statusCode}`,
+  );
+
+  // ── 11. metrics ───────────────────────────────────────────────────────────
+  const metricsResponse = await app.inject({ method: 'GET', url: '/metrics' });
+  check(
+    'GET /metrics exposes Prometheus counters',
+    metricsResponse.statusCode === 200 &&
+      metricsResponse.body.includes('bagaza_orders_total') &&
+      metricsResponse.body.includes('bagaza_orders_by_status'),
+    String(metricsResponse.statusCode),
+  );
+
+  // ── 12. group distribution queue ──────────────────────────────────────────
   const target = await prisma.platform_targets.create({
     data: {
       platform: 'wa_group',
       external_id: `smoke-${Date.now()}@g.us`,
       name: '[SMOKE] group',
       active: true,
+      daily_cap: 1,
     },
   });
 
@@ -459,6 +801,28 @@ try {
     'GET /distribution/queue → reports the queue',
     queueResponse.statusCode === 200 && typeof queueBody.data?.done === 'number',
     `done ${queueBody.data?.done ?? '?'}`,
+  );
+
+  const cappedBroadcast = await app.inject({
+    method: 'POST',
+    url: '/distribution/broadcast',
+    headers: admin,
+    payload: {
+      product_id: product!.id,
+      target_ids: [target.id.toString()],
+      idempotency_prefix: `smoke-capped-${Date.now()}`,
+    },
+  });
+  const cappedBody = cappedBroadcast.json() as {
+    data?: { queued?: number; skipped?: Array<{ reason: string; nextRunAt: string | null }> };
+  };
+  check(
+    'daily cap skips a second broadcast and explains when it can run again',
+    cappedBroadcast.statusCode === 201 &&
+      cappedBody.data?.queued === 0 &&
+      cappedBody.data?.skipped?.[0]?.reason === 'daily_cap_reached' &&
+      Boolean(cappedBody.data?.skipped?.[0]?.nextRunAt),
+    `${cappedBody.data?.queued} / ${cappedBody.data?.skipped?.[0]?.reason ?? '?'}`,
   );
 } finally {
   await cleanup();
