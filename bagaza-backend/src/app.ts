@@ -4,9 +4,12 @@ import { errorHandler } from './core/errors/error-handler.js';
 import {
   registerCors,
   registerHelmet,
+  registerMultipart,
   registerRateLimit,
+  registerStatic,
   registerSwagger,
 } from './core/plugins/index.js';
+import { registerMetricsRoutes } from './core/metrics.js';
 import { registerProtectedRoutes } from './core/security/auth-guards.js';
 import { registerAnalyticsRoutes } from './domains/analytics/routes/analytics.routes.js';
 import { registerDashboardRoutes } from './domains/analytics/routes/dashboard.routes.js';
@@ -18,9 +21,12 @@ import { registerFinanceRoutes } from './domains/finance/routes/finance.routes.j
 import { registerSettlementsRoutes } from './domains/finance/routes/settlements.routes.js';
 import { registerInventoryRoutes } from './domains/inventory/routes/inventory.routes.js';
 import { registerDistributionRoutes } from './domains/marketing/routes/marketing.routes.js';
+import { registerNotificationsRoutes } from './domains/notifications/routes/notifications.routes.js';
 import { registerAgentRoutes } from './domains/orders/routes/agent.routes.js';
 import { registerOrdersRoutes } from './domains/orders/routes/orders.routes.js';
 import { registerInvoicesRoutes } from './domains/payments/routes/payments.routes.js';
+import { registerPaymentIntentsRoutes } from './domains/payments/routes/intents.routes.js';
+import { registerWebhookRoutes } from './domains/payments/routes/webhooks.routes.js';
 import { registerProductsRoutes } from './domains/products/routes/products.routes.js';
 import { registerReservationsRoutes } from './domains/reservations/routes/reservations.routes.js';
 import { registerSettingsRoutes } from './domains/settings/routes/settings.routes.js';
@@ -39,6 +45,8 @@ export async function buildApp() {
   await registerCors(app);
   await registerRateLimit(app);
   await registerSwagger(app);
+  await registerMultipart(app);
+  await registerStatic(app);
   app.setErrorHandler(errorHandler);
 
   app.get('/health', async () => {
@@ -58,6 +66,11 @@ export async function buildApp() {
     };
   });
 
+  await registerMetricsRoutes(app);
+
+  app.get('/', async (_request, reply) => reply.redirect('/admin/'));
+  app.get('/admin', async (_request, reply) => reply.redirect('/admin/'));
+
   await app.register(registerAuthRoutes, { prefix: '/auth' });
 
   await registerProtectedRoutes(app, '/products', registerProductsRoutes);
@@ -68,6 +81,8 @@ export async function buildApp() {
   await registerProtectedRoutes(app, '/reservations', registerReservationsRoutes);
   await registerProtectedRoutes(app, '/suppliers', registerSuppliersRoutes);
   await registerProtectedRoutes(app, '/invoices', registerInvoicesRoutes);
+  await registerProtectedRoutes(app, '/payments', registerPaymentIntentsRoutes);
+  await app.register(registerWebhookRoutes, { prefix: '/webhooks' });
   await registerProtectedRoutes(app, '/conversations', registerConversationsRoutes);
   await registerProtectedRoutes(app, '/distribution', registerDistributionRoutes);
   await registerProtectedRoutes(app, '/whatsapp', registerWhatsappRoutes);
@@ -78,6 +93,7 @@ export async function buildApp() {
   await registerProtectedRoutes(app, '/agent', registerAgentRoutes);
   await registerProtectedRoutes(app, '/settlements', registerSettlementsRoutes);
   await registerProtectedRoutes(app, '/finance', registerFinanceRoutes);
+  await registerProtectedRoutes(app, '/notifications', registerNotificationsRoutes);
   await registerProtectedRoutes(app, '/users', registerUsersRoutes);
 
   return app;

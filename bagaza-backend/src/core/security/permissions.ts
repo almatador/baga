@@ -33,6 +33,7 @@
     assign: 'orders.assign',
     supplier: 'orders.supplier',
     overridePrice: 'orders.override_price',
+    return: 'orders.return',
   },
   reservations: {
     read: 'reservations.read',
@@ -80,6 +81,14 @@
   },
   analytics: {
     read: 'analytics.read',
+  },
+  notifications: {
+    read: 'notifications.read',
+    manage: 'notifications.manage',
+  },
+  payments: {
+    read: 'payments.read',
+    manage: 'payments.manage',
   },
   users: {
     manage: 'users.manage',
@@ -148,6 +157,8 @@ export function permissionForRoute(
   if (prefix === '/orders') {
     if (path.endsWith('/approve')) return permissionOnly(verb === 'POST', permissions.orders.approve);
     if (path.endsWith('/cancel')) return permissionOnly(verb === 'POST', permissions.orders.cancel);
+    if (path.endsWith('/return')) return permissionOnly(verb === 'POST', permissions.orders.return);
+    if (path.endsWith('/returns')) return permissionOnly(verb === 'GET', permissions.orders.read);
     if (path.endsWith('/assign')) return permissionOnly(verb === 'POST', permissions.orders.assign);
     if (path.endsWith('/dispatch')) {
       return permissionOnly(verb === 'POST', permissions.orders.updateStatus);
@@ -215,6 +226,16 @@ export function permissionForRoute(
 
   if (prefix === '/finance') {
     return verb === 'GET' ? permissions.finance.read : undefined;
+  }
+
+  if (prefix === '/notifications') {
+    if (verb === 'GET') return permissions.notifications.read;
+    return permissions.notifications.manage;
+  }
+
+  if (prefix === '/payments') {
+    if (verb === 'GET') return permissions.payments.read;
+    return permissions.payments.manage;
   }
 
   if (prefix === '/users') {
