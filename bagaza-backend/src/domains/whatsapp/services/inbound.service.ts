@@ -1,16 +1,32 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '../../../core/database/index.js';
 import { money, moneyToString } from '../../../core/utils/money.js';
-import { intakeMessage } from '../../orders/services/intake.service.js';
-import type { Actor } from '../../orders/services/orders.service.js';
+import { createOrder, type Actor } from '../../orders/services/orders.service.js';
+import { loadCatalog } from '../../orders/services/intake.service.js';
+import {
+  buildClarificationQuestions,
+  parseOrderMessage,
+  type CatalogProduct,
+} from '../../orders/services/intake.parser.js';
+import {
+  addressPrompt,
+  clearConversation,
+  extractAddress,
+  getConversation,
+  isCancelMessage,
+  looksLikeAddress,
+  saveConversation,
+  type ConversationDraft,
+} from './conversation.service.js';
 
 /**
  * Transport-agnostic WhatsApp inbound handler.
  *
  * The Baileys worker (or any other transport) only has to translate a raw socket
  * event into `InboundMessage` and provide a `reply` function. Everything else —
- * idempotency, phone normalisation, order intake, confirmation text, audit rows —
- * lives here and is fully testable without WhatsApp.
+ * idempotency, phone normalisation, multi-turn clarification, address capture,
+ * order intake, confirmation text, audit rows — lives here and is fully
+ * testable without WhatsApp.
  */
 
 export type InboundMessage = {
@@ -28,8 +44,10 @@ export type ReplySender = (chatJid: string, text: string) => Promise<void>;
 
 export type InboundResult =
   | { status: 'duplicate' }
-  | { status: 'ignored'; reason: string }
+  | { status: 'ignored'; reason: string; reply?: string | null }
   | { status: 'needs_info'; questions: string[]; reply: string | null }
+  | { status: 'awaiting_address'; reply: string }
+  | { status: 'cancelled'; reply: string }
   | { status: 'created'; orderId: number; orderNumber: string | null; reply: string | null }
   | { status: 'failed'; error: string };
 
@@ -43,7 +61,10 @@ export async function handleInbound(
 
   try {
     if (message.fromMe) {
-      return await finish(message.waMessageId, { status: 'ignored', reason: 'message sent by the bot' });
+      return await finish(message.waMessageId, {
+        status: 'ignored',
+        reason: 'message sent by the bot',
+      });
     }
 
     const text = message.text?.trim() ?? '';
@@ -52,54 +73,112 @@ export async function handleInbound(
     }
 
     const phone = phoneFromJid(message.senderJid);
-    const outcome = await intakeMessage(
-      {
-        text,
-        phone: phone ?? undefined,
-        source: message.isGroup ? 'group' : 'dm',
-      },
-      actor,
-    );
-
-    if (outcome.kind === 'ignored') {
-      return await finish(message.waMessageId, { status: 'ignored', reason: outcome.reason });
+    if (!phone) {
+      return await finish(message.waMessageId, {
+        status: 'ignored',
+        reason: 'cannot resolve a phone number for this sender',
+      });
     }
 
-    if (outcome.kind === 'needs_info') {
-      const body = outcome.questions.join('\n');
+    if (isCancelMessage(text)) {
+      await clearConversation(phone);
+      const body = 'تمام، لغيت الطلب الحالي 👍\nلما تحب تطلب ابعت كود المنتج + اللون + المقاس.';
+      await reply(message.chatJid, body);
+      await logOutbound(phone, body);
+      return await finish(message.waMessageId, { status: 'cancelled', reply: body });
+    }
+
+    const conversation = await getConversation(phone);
+    const source: 'dm' | 'group' = message.isGroup ? 'group' : 'dm';
+    const catalog = await loadCatalog();
+
+    // ── 1. We asked for the address: this message is the answer. ─────────────
+    if (conversation?.stage === 'awaiting_address') {
+      const fresh = parseOrderMessage(text, catalog);
+
+      if (fresh.matched) {
+        // The customer ignored the address question and started a new order.
+        await clearConversation(phone);
+        return await completeOrClarify({
+          parsed: fresh,
+          text,
+          phone,
+          chatJid: message.chatJid,
+          source,
+          customerName: message.pushName,
+          actor,
+          reply,
+          waMessageId: message.waMessageId,
+          catalog,
+        });
+      }
+
+      const address = extractAddress(text);
+      if (!address) {
+        await saveConversation(phone, message.chatJid, 'awaiting_address', conversation.draft);
+        const body = addressPrompt();
+        await reply(message.chatJid, body);
+        await logOutbound(phone, body);
+        return await finish(message.waMessageId, { status: 'awaiting_address', reply: body });
+      }
+
+      const order = await createFromDraft(conversation.draft, phone, address, message.pushName, actor);
+      await clearConversation(phone);
+      const body = confirmationMessage({
+        orderNumber: order.order_number,
+        productName: conversation.draft.productName,
+        color: conversation.draft.color,
+        size: conversation.draft.size,
+        quantity: conversation.draft.quantity,
+        total: moneyToString(money(order.total_price)),
+        address,
+        channel: source,
+      });
       await reply(message.chatJid, body);
       await logOutbound(phone, body);
       return await finish(message.waMessageId, {
-        status: 'needs_info',
-        questions: outcome.questions,
+        status: 'created',
+        orderId: order.id,
+        orderNumber: order.order_number,
         reply: body,
       });
     }
 
-    const order = outcome.order as {
-      id: number;
-      order_number: string | null;
-      total_price: Prisma.Decimal;
-      status: string;
-    };
+    // ── 2. Continue an unfinished clarification, or start from this message. ─
+    let mergedText = text;
+    let parsed = parseOrderMessage(text, catalog);
 
-    const body = confirmationMessage({
-      orderNumber: order.order_number,
-      productName: outcome.parsed.productName,
-      color: outcome.parsed.color,
-      size: outcome.parsed.size,
-      quantity: outcome.parsed.quantity,
-      total: moneyToString(money(order.total_price)),
-    });
+    if (!parsed.matched && conversation?.stage === 'awaiting_variant') {
+      mergedText = `${conversation.draft.text} ${text}`;
+      parsed = parseOrderMessage(mergedText, catalog);
+    }
 
-    await reply(message.chatJid, body);
-    await logOutbound(phone, body);
+    if (!parsed.matched) {
+      if (!message.isGroup && looksLikeOrderQuestion(text)) {
+        const body =
+          'ابعت كود المنتج + اللون + المقاس 👜\nمثال: BGZ-P12 أسود مقاس M عدد 2';
+        await reply(message.chatJid, body);
+        await logOutbound(phone, body);
+        return await finish(message.waMessageId, {
+          status: 'ignored',
+          reason: parsed.reason,
+          reply: body,
+        });
+      }
+      return await finish(message.waMessageId, { status: 'ignored', reason: parsed.reason });
+    }
 
-    return await finish(message.waMessageId, {
-      status: 'created',
-      orderId: order.id,
-      orderNumber: order.order_number,
-      reply: body,
+    return await completeOrClarify({
+      parsed,
+      text: mergedText,
+      phone,
+      chatJid: message.chatJid,
+      source,
+      customerName: message.pushName,
+      actor,
+      reply,
+      waMessageId: message.waMessageId,
+      catalog,
     });
   } catch (error) {
     const messageText = error instanceof Error ? error.message : String(error);
@@ -109,6 +188,117 @@ export async function handleInbound(
     });
     return { status: 'failed', error: messageText };
   }
+}
+
+async function completeOrClarify(input: {
+  parsed: Extract<ReturnType<typeof parseOrderMessage>, { matched: true }>;
+  text: string;
+  phone: string;
+  chatJid: string;
+  source: 'dm' | 'group';
+  customerName?: string;
+  actor: Actor;
+  reply: ReplySender;
+  waMessageId: string;
+  catalog: CatalogProduct[];
+}): Promise<InboundResult> {
+  const { parsed, phone, chatJid } = input;
+
+  const draft: ConversationDraft = {
+    text: input.text,
+    productId: parsed.productId,
+    variantId: parsed.variantId,
+    quantity: parsed.quantity,
+    code: parsed.code,
+    productName: parsed.productName,
+    color: parsed.color,
+    size: parsed.size,
+    source: input.source,
+    groupId: null,
+  };
+
+  if (parsed.missing.length) {
+    await saveConversation(phone, chatJid, 'awaiting_variant', draft);
+    const questions = buildClarificationQuestions(parsed, input.catalog);
+    const body = questions.join('\n');
+    await input.reply(chatJid, body);
+    await logOutbound(phone, body);
+    return await finish(input.waMessageId, {
+      status: 'needs_info',
+      questions,
+      reply: body,
+    });
+  }
+
+  const customer = await prisma.customers.findUnique({ where: { phone } });
+  const address =
+    extractAddressFromMessage(input.text) ?? customer?.address ?? null;
+
+  // DMs need an address before the order is created. Groups: the team follows up privately.
+  if (input.source === 'dm' && !address) {
+    await saveConversation(phone, chatJid, 'awaiting_address', draft);
+    const body = addressPrompt();
+    await input.reply(chatJid, body);
+    await logOutbound(phone, body);
+    return await finish(input.waMessageId, { status: 'awaiting_address', reply: body });
+  }
+
+  const order = await createFromDraft(draft, phone, address, input.customerName, input.actor);
+  await clearConversation(phone);
+
+  const body = confirmationMessage({
+    orderNumber: order.order_number,
+    productName: parsed.productName,
+    color: parsed.color,
+    size: parsed.size,
+    quantity: parsed.quantity,
+    total: moneyToString(money(order.total_price)),
+    address,
+    channel: input.source,
+  });
+  await input.reply(chatJid, body);
+  await logOutbound(phone, body);
+
+  return await finish(input.waMessageId, {
+    status: 'created',
+    orderId: order.id,
+    orderNumber: order.order_number,
+    reply: body,
+  });
+}
+
+async function createFromDraft(
+  draft: ConversationDraft,
+  phone: string,
+  address: string | null,
+  customerName: string | undefined,
+  actor: Actor,
+) {
+  const { order } = await createOrder(
+    {
+      customer: { phone, name: customerName },
+      source: draft.source,
+      group_id: draft.groupId,
+      address,
+      note: `WhatsApp intake · كود ${draft.code} · رسالة: ${draft.text.slice(0, 400)}`,
+      items: [{ variant_id: draft.variantId, quantity: draft.quantity }],
+    },
+    actor,
+  );
+  return order as {
+    id: number;
+    order_number: string | null;
+    total_price: Prisma.Decimal;
+    status: string;
+  };
+}
+
+function extractAddressFromMessage(text: string): string | null {
+  return looksLikeAddress(text) ? extractAddress(text) : null;
+}
+
+function looksLikeOrderQuestion(text: string): boolean {
+  return /(?:بكام|سعر|عندكم|متاح|متوفر|شنط|شنطه|حقيبه|\?|؟)/i.test(text);
 }
 
 /** Inserts the raw event exactly once. Returns false when it is a replay. */
@@ -171,14 +361,24 @@ export function confirmationMessage(input: {
   size: string;
   quantity: number;
   total: string;
+  address?: string | null;
+  channel?: 'dm' | 'group';
 }): string {
   const ref = input.orderNumber ? ` رقم ${input.orderNumber}` : '';
   const variant = [input.color, input.size].filter(Boolean).join(' - ');
-  return [
+  const lines = [
     `تم تسجيل طلبك${ref} ✅`,
     `${input.productName}${variant ? ` (${variant})` : ''} × ${input.quantity}`,
     `الإجمالي: ${input.total} ج.م`,
-    '',
-    'هيتواصل معاك فريقنا لتأكيد العنوان وميعاد التوصيل.',
-  ].join('\n');
+  ];
+
+  if (input.address) lines.push(`العنوان: ${input.address}`);
+  lines.push('');
+  lines.push(
+    input.channel === 'group'
+      ? 'هنتواصل معاك على الخاص لتأكيد العنوان وميعاد التوصيل.'
+      : 'هيتواصل معاك فريقنا لتأكيد ميعاد التوصيل.',
+  );
+
+  return lines.join('\n');
 }
