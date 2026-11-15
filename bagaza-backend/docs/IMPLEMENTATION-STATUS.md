@@ -20,7 +20,7 @@ Verification on 2026-11-15:
 
 - `npm run build` — clean.
 - `npx vitest run` — **147 tests green** (7 files).
-- `npx tsx scripts/smoke-commerce.ts <password>` — **62 checks green** against the
+- `npx tsx scripts/smoke-commerce.ts <password>` — **60 checks green** against the
   real database, including conversational intake, idempotency, returns, payment
   intents, notifications, image upload, CSV exports, metrics and distribution caps.
 - `npx tsx scripts/smoke-admin.ts <password>` — SPA + auth + metrics served.

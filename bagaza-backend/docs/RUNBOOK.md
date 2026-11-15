@@ -313,6 +313,13 @@ intermittent `500`s, `Too many connections`, or timeouts under load.
 - Keep `connection_limit=5` (or lower) in `DATABASE_URL`.
 - Do not run the API, the WhatsApp worker and a smoke script at the same time
   against the same small instance unless the limit allows it.
+- Interactive transactions use `TRANSACTION_OPTIONS` from
+  `src/core/database/prisma.ts` (`maxWait: 10s`, `timeout: 20s`) instead of
+  Prisma's 2s/5s defaults: one order creation is 10+ round-trips through the
+  Clever Cloud proxy, and aborting halfway is worse than waiting.
+- If a request fails with `Transaction already closed` or the connector error
+  `P1001`/`P2010`, it is the link, not the business logic — retry after the
+  database page in the console goes green.
 
 ---
 

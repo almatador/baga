@@ -57,7 +57,7 @@ cd bagaza-backend
 npm run build
 npx vitest run                                   # 147 tests, no database needed
 npx tsx scripts/smoke-auth.ts
-npx tsx scripts/smoke-commerce.ts <admin-password>   # 62 checks against the real DB
+npx tsx scripts/smoke-commerce.ts <admin-password>   # 60 checks against the real DB
 npx tsx scripts/smoke-admin.ts <admin-password>      # SPA + auth + metrics
 ```
 
