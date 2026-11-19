@@ -3,13 +3,15 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#070d0c" />
     <title>BAGAZA — مركز التشغيل</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="./styles.css" />
+    <link rel="stylesheet" href="./styles.css?v=20261119c" />
   </head>
   <body>
     <section id="login" class="login-screen">
@@ -33,28 +35,40 @@
     </section>
 
     <div id="app" class="shell hidden">
-      <aside class="sidebar">
+      <aside class="sidebar" id="sidebar">
         <div class="brand">
-          <span class="logo">BAGAZA</span>
-          <span id="current-user" class="muted small"></span>
+          <span class="brand-mark">B</span>
+          <span class="brand-copy"><span class="logo">BAGAZA</span><span class="muted small">مركز العمليات</span></span>
         </div>
         <nav id="nav">
-          <button data-view="dashboard" class="nav-item active">لوحة التحكم</button>
-          <button data-view="orders" class="nav-item">الطلبات</button>
-          <button data-view="products" class="nav-item">المنتجات</button>
-          <button data-view="notifications" class="nav-item">
-            الإشعارات <span id="nav-badge" class="badge hidden">0</span>
-          </button>
-          <button data-view="finance" class="nav-item">المالية</button>
-          <button data-view="whatsapp" class="nav-item">واتساب</button>
+          <p class="nav-section">نظرة عامة</p>
+          <button data-view="dashboard" class="nav-item active"><span class="nav-icon">◫</span>لوحة التحكم</button>
+          <button data-view="analytics" class="nav-item"><span class="nav-icon">⌁</span>التحليلات</button>
+          <p class="nav-section">العمليات والتجارة</p>
+          <button data-view="orders" class="nav-item"><span class="nav-icon">▤</span>الطلبات</button>
+          <button data-view="products" class="nav-item"><span class="nav-icon">◇</span>المنتجات</button>
+          <button data-view="customers" class="nav-item"><span class="nav-icon">◎</span>العملاء</button>
+          <button data-view="inventory" class="nav-item"><span class="nav-icon">▦</span>المخزون</button>
+          <p class="nav-section">سلسلة الإمداد</p>
+          <button data-view="suppliers" class="nav-item"><span class="nav-icon">⌂</span>الموردون</button>
+          <button data-view="deliveries" class="nav-item"><span class="nav-icon">↗</span>التوصيل والمندوبون</button>
+          <button data-view="agent" class="nav-item hidden"><span class="nav-icon">▱</span>مهامي كمندوب</button>
+          <p class="nav-section">القنوات والمالية</p>
+          <button data-view="whatsapp" class="nav-item"><span class="nav-icon">◌</span>واتساب</button>
+          <button data-view="distribution" class="nav-item"><span class="nav-icon">⇢</span>التوزيع</button>
+          <button data-view="finance" class="nav-item"><span class="nav-icon">＄</span>المالية</button>
+          <button data-view="notifications" class="nav-item"><span class="nav-icon">♧</span>الإشعارات <span id="nav-badge" class="badge hidden">0</span></button>
+          <p class="nav-section">إدارة النظام</p>
+          <button data-view="users" class="nav-item"><span class="nav-icon">♙</span>المستخدمون</button>
         </nav>
-        <button id="logout" class="btn ghost logout">تسجيل الخروج</button>
+        <div class="sidebar-footer"><span id="current-user" class="muted small"></span><button id="logout" class="btn ghost logout">تسجيل الخروج</button></div>
       </aside>
 
       <div class="content">
         <header class="topbar">
-          <h1 id="page-title">لوحة التحكم</h1>
+          <div class="page-heading"><span class="eyebrow">BAGAZA / OPERATIONS</span><h1 id="page-title">لوحة التحكم</h1></div>
           <div class="topbar-actions">
+            <span class="live-indicator"><i></i> بيانات مباشرة</span>
             <button id="refresh" class="btn ghost" title="تحديث">↻ تحديث</button>
           </div>
         </header>
@@ -71,6 +85,6 @@
 
     <div id="toast" class="toast hidden"></div>
 
-    <script src="./app.js" defer></script>
+    <script src="./app.js?v=20261119c" defer></script>
   </body>
 </html>

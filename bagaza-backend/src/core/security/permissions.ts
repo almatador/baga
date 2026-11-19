@@ -209,7 +209,9 @@ export function permissionForRoute(
 
   // Admin view of deliveries
   if (prefix === '/deliveries') {
-    if (verb === 'GET') return permissions.deliveries.read;
+    // Admin listings include every courier and delivery. Agents must use the
+    // separately scoped /agent routes, which derive identity from the token.
+    if (verb === 'GET') return permissions.deliveries.manage;
     return permissions.deliveries.manage;
   }
 

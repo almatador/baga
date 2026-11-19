@@ -17,6 +17,7 @@ import { resolve } from 'node:path';
 import pino from 'pino';
 import { prisma } from '../src/core/database/index.js';
 import { handleInbound } from '../src/domains/whatsapp/services/inbound.service.js';
+import { drainOutbox } from '../src/domains/whatsapp/services/outbox.service.js';
 import {
   drainQueue,
   type DistributionSender,
@@ -45,6 +46,10 @@ async function main() {
     console.log('[whatsapp] mock transport ready — POST /whatsapp/simulate to feed messages.');
     startDistributionLoop(async ({ externalId, payload }) => {
       console.log(`[mock] would send ${payload.images.length} image(s) + text to ${externalId}`);
+      return { messageId: `mock-${Date.now()}` };
+    });
+    startOutboxLoop(async (jid, text) => {
+      console.log(`[mock] customer message → ${jid}: ${text.slice(0, 80)}`);
       return { messageId: `mock-${Date.now()}` };
     });
     return;
@@ -190,6 +195,39 @@ async function main() {
 
     return { messageId: lastId };
   });
+
+  startOutboxLoop(async (jid, text) => {
+    const sent = await sock.sendMessage(jid, { text });
+    return { messageId: sent?.key?.id };
+  });
+}
+
+/** Sends queued customer updates (order status, reminders) via the same socket. */
+function startOutboxLoop(send: (jid: string, text: string) => Promise<unknown>) {
+  let busy = false;
+
+  const tick = async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      const processed = await drainOutbox(send, { max: 15 });
+      const failed = processed.filter((item) => item.status !== 'sent');
+      if (processed.length) {
+        console.log(
+          `[whatsapp] outbox: ${processed.length - failed.length} sent, ${failed.length} retry/failed`,
+        );
+      }
+    } catch (error) {
+      console.error('[whatsapp] outbox loop error:', error);
+    } finally {
+      busy = false;
+    }
+  };
+
+  setInterval(() => {
+    void tick();
+  }, 5000);
+  void tick();
 }
 
 /** Polls the outbound queue with the same socket that receives messages. */

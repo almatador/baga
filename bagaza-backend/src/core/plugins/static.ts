@@ -17,11 +17,13 @@ export async function registerStatic(app: FastifyInstance) {
     index: false,
   });
 
+  // The SPA files are not fingerprinted, so caching them for an hour hides
+  // dashboard updates. Always revalidate the admin HTML/JS/CSS.
   await app.register(fastifyStatic, {
     root: resolve(process.cwd(), 'public', 'admin'),
     prefix: '/admin/',
     decorateReply: false,
-    maxAge: '1h',
+    maxAge: 0,
     index: ['index.html'],
   });
 }

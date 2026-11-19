@@ -1,4 +1,6 @@
 import type { FastifyInstance } from 'fastify';
+import { Prisma } from '@prisma/client';
+import { z } from 'zod';
 import { prisma } from '../../../core/database/index.js';
 import { sendOk } from '../../../core/http/route-utils.js';
 import { moneyToString, money, ZERO } from '../../../core/utils/money.js';
@@ -101,6 +103,54 @@ export async function registerDashboardRoutes(app: FastifyInstance) {
     });
   });
 
+  /**
+   * Daily order/revenue series for the operations dashboard.
+   * Missing days are filled with zeroes so the chart never invents a slope.
+   */
+  app.get('/trend', async (request, reply) => {
+    const query = z
+      .object({ days: z.coerce.number().int().min(1).max(90).default(14) })
+      .parse(request.query);
+
+    const from = startOfDay(addDays(new Date(), -(query.days - 1)));
+
+    const rows = await prisma.$queryRaw<
+      Array<{ day: string; orders: bigint | number; revenue: Prisma.Decimal | number; delivered: bigint | number }>
+    >(Prisma.sql`
+      SELECT
+        DATE_FORMAT(created_at, '%Y-%m-%d') AS day,
+        COUNT(*) AS orders,
+        COALESCE(SUM(CASE WHEN status NOT IN ('cancelled', 'returned') THEN total_price ELSE 0 END), 0) AS revenue,
+        COALESCE(SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END), 0) AS delivered
+      FROM orders
+      WHERE created_at >= ${from}
+      GROUP BY DATE_FORMAT(created_at, '%Y-%m-%d')
+      ORDER BY day ASC
+    `);
+
+    const byDay = new Map(rows.map((row) => [String(row.day), row]));
+    const points = Array.from({ length: query.days }, (_, index) => {
+      const date = addDays(from, index);
+      const key = localDateKey(date);
+      const row = byDay.get(key);
+      return {
+        date: key,
+        orders: Number(row?.orders ?? 0),
+        revenue: moneyToString(money(row?.revenue ?? 0)),
+        delivered: Number(row?.delivered ?? 0),
+      };
+    });
+
+    return sendOk(reply, {
+      days: query.days,
+      totalOrders: points.reduce((sum, point) => sum + point.orders, 0),
+      totalRevenue: moneyToString(
+        points.reduce((sum, point) => sum.plus(money(point.revenue)), ZERO),
+      ),
+      points,
+    });
+  });
+
   app.get('/health', async (_request, reply) => {
     const [lastOrder, lastEvent] = await prisma.$transaction([
       prisma.orders.findFirst({ orderBy: { created_at: 'desc' }, select: { created_at: true } }),
@@ -115,6 +165,21 @@ export async function registerDashboardRoutes(app: FastifyInstance) {
 }
 
 function startOfToday(): Date {
-  const now = new Date();
-  return new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  return startOfDay(new Date());
+}
+
+function startOfDay(date: Date): Date {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate());
+}
+
+function addDays(date: Date, days: number): Date {
+  const next = new Date(date);
+  next.setDate(next.getDate() + days);
+  return next;
+}
+
+function localDateKey(date: Date): string {
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${date.getFullYear()}-${month}-${day}`;
 }

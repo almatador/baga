@@ -93,4 +93,10 @@ describe('actual route permission coverage', () => {
   it.each(routes)('%s: %s %s', (_name, prefix, method, path) => {
     expect(permissionForRoute(prefix, method, path)).toBeDefined();
   });
+
+  it('keeps agent delivery reads scoped to the agent portal', () => {
+    expect(permissionForRoute('/deliveries', 'GET', '/')).toBe('deliveries.manage');
+    expect(permissionForRoute('/deliveries', 'GET', '/agents')).toBe('deliveries.manage');
+    expect(permissionForRoute('/agent', 'GET', '/orders')).toBe('deliveries.read');
+  });
 });

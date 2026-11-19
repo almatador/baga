@@ -43,7 +43,7 @@ npm run dev
 | Agent portal | `GET /agent/orders`, `GET /agent/summary`, `POST /agent/orders/:id/picked-up`, `POST /agent/orders/:id/delivered`, `POST /agent/orders/:id/failed` |
 | Settlements | `GET /settlements`, `GET /settlements/outstanding`, `POST /settlements` |
 | Finance | `GET /finance/balances`, `GET /finance/ledger`, `GET /finance/export/orders.csv`, `GET /finance/export/ledger.csv`, `GET /finance/export/returns.csv`, `GET /finance/agents/:agentId/balance`, `GET /finance/customers/:customerId/balance` |
-| Dashboard & analytics | `GET /dashboard/summary`, `GET /dashboard/health`, `GET /analytics/summary` |
+| Dashboard & analytics | `GET /dashboard/summary`, `GET /dashboard/trend?days=14`, `GET /dashboard/health`, `GET /analytics/summary` |
 | WhatsApp | `GET/POST /whatsapp/groups`, `PATCH /whatsapp/groups/:id`, `GET/POST /whatsapp/messages`, `GET /whatsapp/settings`, `POST /whatsapp/simulate`, `GET /whatsapp/events`, `GET /whatsapp/sessions`, `GET /whatsapp/phone-preview` |
 | Distribution | `POST /distribution/broadcast`, `GET /distribution/queue` |
 | Notifications | `GET /notifications`, `GET /notifications/unread-count`, `POST /notifications/:id/read`, `POST /notifications/read-all` |
@@ -103,6 +103,20 @@ nothing twice. Unsigned → `401`; no secret configured → `503`.
 
 Returns the created `product_images` row with an absolute URL when
 `PUBLIC_BASE_URL` is set. Files are served from `GET /uploads/<file>`.
+
+### WhatsApp bot & outbox
+
+`POST /whatsapp/simulate` runs the production inbound handler without a socket.
+The bot answers Arabic DMs for greetings, catalogue/price questions, order status,
+thanks, complaints (with an admin notification), and falls back to clear ordering
+instructions. Group chats only create orders from a complete product code; they
+do not receive small-talk replies.
+
+`POST /whatsapp/messages` writes a customer message with `status = pending`.
+The worker drains that queue every 5 seconds (`drainOutbox`) and retries a
+transient failure twice before marking it `failed`. Order lifecycle transitions
+queue customer updates automatically through the same outbox (`confirmed`,
+`preparing`, `ready`, `out_for_delivery`, `delivered`, `cancelled`, `returned`).
 
 ### CSV exports
 

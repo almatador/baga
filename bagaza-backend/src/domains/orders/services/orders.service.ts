@@ -26,6 +26,7 @@ import {
 } from '../constants/order-state.js';
 import { commitSale, receiveStock, releaseStock, reserveStock } from '../../inventory/services/stock.service.js';
 import { accounts, orderPostings, postLedger } from '../../finance/services/ledger.service.js';
+import { queueCustomerStatusMessage } from '../../notifications/services/customer-messages.service.js';
 import { notify } from '../../notifications/services/notifications.service.js';
 
 export type Actor = { type: 'admin' | 'system' | 'agent'; id?: bigint | null };
@@ -85,6 +86,10 @@ async function recordHistory(
       reason: input.reason,
     },
   });
+
+  if (input.field === 'status') {
+    await queueCustomerStatusMessage(tx, { orderId: input.orderId, status: input.to });
+  }
 }
 
 async function resolveCustomer(

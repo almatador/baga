@@ -5,9 +5,11 @@ import { createOrder, type Actor } from '../../orders/services/orders.service.js
 import { loadCatalog } from '../../orders/services/intake.service.js';
 import {
   buildClarificationQuestions,
+  normalizeText,
   parseOrderMessage,
   type CatalogProduct,
 } from '../../orders/services/intake.parser.js';
+import { notifyQuietly } from '../../notifications/services/notifications.service.js';
 import {
   addressPrompt,
   clearConversation,
@@ -154,16 +156,17 @@ export async function handleInbound(
     }
 
     if (!parsed.matched) {
-      if (!message.isGroup && looksLikeOrderQuestion(text)) {
-        const body =
-          'ابعت كود المنتج + اللون + المقاس 👜\nمثال: BGZ-P12 أسود مقاس M عدد 2';
-        await reply(message.chatJid, body);
-        await logOutbound(phone, body);
-        return await finish(message.waMessageId, {
-          status: 'ignored',
-          reason: parsed.reason,
-          reply: body,
+      // DMs get real customer service: greeting, catalogue, price, order status,
+      // complaints and a safe fallback. Groups stay quiet unless it is an order.
+      if (!message.isGroup) {
+        const handled = await respondToIntent({
+          text,
+          phone,
+          chatJid: message.chatJid,
+          pushName: message.pushName,
+          reply,
         });
+        return await finish(message.waMessageId, handled);
       }
       return await finish(message.waMessageId, { status: 'ignored', reason: parsed.reason });
     }
@@ -188,6 +191,307 @@ export async function handleInbound(
     });
     return { status: 'failed', error: messageText };
   }
+}
+
+type CustomerIntent =
+  | 'greeting'
+  | 'catalog'
+  | 'price'
+  | 'status'
+  | 'complaint'
+  | 'thanks'
+  | 'unknown';
+
+const ORDER_STATUS_LABELS: Record<string, string> = {
+  draft: 'مسودة',
+  needs_info: 'محتاج بيانات',
+  awaiting_supplier: 'بانتظار تأكيد المورد',
+  awaiting_admin: 'بانتظار اعتماد الإدارة',
+  confirmed: 'تم التأكيد',
+  preparing: 'قيد التجهيز',
+  ready: 'جاهز للتوصيل',
+  out_for_delivery: 'مع مندوب التوصيل',
+  delivered: 'تم التسليم',
+  cancelled: 'ملغي',
+  returned: 'مرتجع',
+};
+
+const GREETING_RE =
+  /^(?:السلام عليكم|سلام عليكم|مرحبا|مرحبا بكم|اهلا|اهلا بيك|هلا|هاي|hello|hi|hey|صباح الخير|مساء الخير|ازيك|ازيكم|عامل ايه|عامله ايه)[\s!.,،؟?]*$/;
+const COMPLAINT_RE =
+  /(?:شكوي|شكوى|زعلان|مش راضي|مش عاجبني|سيء|وحش|تاخير|متاخر|محدش رد|مفيش رد|خدمه سييه|خدمة سيئة|عايز اتكلم مع|عاوز اتكلم مع|موظف|بشري|human|agent|مشكله|مشكلة)/;
+const STATUS_RE =
+  /(?:طلبي|الطلب|طلب|اوردر|order).*(?:فين|وصل|وصلني|حاله|حالة|تتبع|متاخر|تاخير)|(?:حاله|حالة|وضع)\s*(?:الطلب|طلبي|طلب|الاوردر)|order status|track order/;
+const THANKS_RE = /(?:شكرا|شكرا جدا|تسلم|تسلمي|ميرسي|thanks|thank you|جزاك الله)/;
+const CATALOG_RE = /(?:منتجات|كتالوج|الاسعار|اسعار|عرض|عروض|عايز اشتري|عاوز اشتري|عايز اطلب|عاوز اطلب)/;
+const PRICE_RE = /(?:بكام|بكم|سعر|كام|price|عندكم|متاح|متوفر|موجود|الوان|مقاسات|شنط|شنطه)/;
+
+const NAME_STOP_WORDS = new Set([
+  'بكام',
+  'بكم',
+  'سعر',
+  'كام',
+  'عندكم',
+  'متاح',
+  'متوفر',
+  'موجود',
+  'منتج',
+  'المنتج',
+  'منتجات',
+  'شنطه',
+  'شنط',
+  'حقيبه',
+  'حقائب',
+  'لون',
+  'الوان',
+  'مقاس',
+  'مقاسات',
+  'عايز',
+  'عاوز',
+  'ممكن',
+  'لو',
+  'سمحت',
+  'من',
+  'في',
+  'علي',
+  'عن',
+  'ايه',
+  'اللي',
+]);
+
+function detectIntent(text: string): CustomerIntent {
+  const normalized = normalizeText(text);
+  if (COMPLAINT_RE.test(normalized)) return 'complaint';
+  if (STATUS_RE.test(normalized)) return 'status';
+  if (THANKS_RE.test(normalized)) return 'thanks';
+  if (GREETING_RE.test(normalized)) return 'greeting';
+  if (CATALOG_RE.test(normalized)) return 'catalog';
+  if (PRICE_RE.test(normalized)) return 'price';
+  return 'unknown';
+}
+
+async function respondToIntent(input: {
+  text: string;
+  phone: string;
+  chatJid: string;
+  pushName?: string;
+  reply: ReplySender;
+}): Promise<InboundResult> {
+  const intent = detectIntent(input.text);
+
+  if (await isBotRateLimited(input.phone)) {
+    return { status: 'ignored', reason: 'bot rate limit' };
+  }
+
+  let body: string;
+
+  switch (intent) {
+    case 'complaint':
+      body = [
+        'وصلتنا شكوتك 🙏',
+        'فريق خدمة العملاء هيراجعها ويتواصل معاك في أقرب وقت.',
+        'لو عندك رقم طلب ابعتهولنا هنا عشان نسرّع المتابعة.',
+      ].join('\n');
+      await notifyQuietly({
+        type: 'system',
+        title: `شكوى عميل${input.pushName ? `: ${input.pushName}` : ''}`,
+        body: `${input.phone}\n${input.text.slice(0, 600)}`,
+        refType: 'customer',
+        refId: input.phone,
+      });
+      break;
+
+    case 'status': {
+      const order = await latestOrderForPhone(input.phone);
+      body = order
+        ? [
+            `آخر طلب ليك: ${order.order_number ?? order.id}`,
+            `الحالة: ${ORDER_STATUS_LABELS[order.status ?? ''] ?? order.status ?? 'غير محددة'}`,
+            `الإجمالي: ${moneyToString(money(order.total_price))} ج.م`,
+            'لو محتاج تعديل أو استفسار تاني، ابعتلنا هنا.',
+          ].join('\n')
+        : [
+            'مفيش طلب مسجل على الرقم ده 🙏',
+            'لو طلبت من رقم تاني، ابعتلنا رقم الطلب أو الرقم اللي طلبت بيه.',
+            'وللطلب: ابعت كود المنتج + اللون + المقاس + العدد.',
+          ].join('\n');
+      break;
+    }
+
+    case 'thanks':
+      body = 'العفو ❤️ نورت BAGAZA — لو احتجت أي حاجة إحنا هنا.';
+      break;
+
+    case 'greeting':
+      body = [
+        'أهلًا بيك في BAGAZA 👜',
+        'شنط وحقائب مختارة بعناية، وتوصيل لباب البيت.',
+        '',
+        'عشان تطلب: ابعت كود المنتج + اللون + المقاس + العدد.',
+        'مثال: BGZ-P12 أسود M عدد 1',
+        'اكتب "منتجات" تشوف المتاح والأسعار، أو "حالة طلب" تتابع طلبك.',
+      ].join('\n');
+      break;
+
+    case 'catalog':
+    case 'price': {
+      const products = await loadShowcase();
+      const match = findShowcaseProduct(input.text, products);
+      if (match) {
+        body = priceReply(match);
+      } else if (products.length) {
+        body = [
+          '📦 المنتجات المتاحة حاليًا:',
+          ...products.slice(0, 8).map(showcaseLine),
+          '',
+          'للطلب ابعت: الكود + اللون + المقاس + العدد.',
+        ].join('\n');
+      } else {
+        body = 'الكتالوج بيتحدّث حاليًا 🙏 ابعتلنا اسم الشنطة أو كودها وفريقنا هيساعدك.';
+      }
+      break;
+    }
+
+    default:
+      body = [
+        'مش متأكد إني فهمت قصدك 🙏',
+        'للطلب: ابعت كود المنتج + اللون + المقاس + العدد.',
+        'اكتب "منتجات" لعرض الأسعار، أو "حالة طلب" لمتابعة طلبك.',
+        'ولو محتاج حد من الفريق اكتب "موظف".',
+      ].join('\n');
+      break;
+  }
+
+  await input.reply(input.chatJid, body);
+  await logOutbound(input.phone, body);
+  return { status: 'ignored', reason: `intent:${intent}`, reply: body };
+}
+
+async function isBotRateLimited(phone: string): Promise<boolean> {
+  try {
+    const count = await prisma.whatsapp_messages.count({
+      where: {
+        phone,
+        sender: 'bot',
+        created_at: { gte: new Date(Date.now() - 5 * 60_000) },
+      },
+    });
+    return count >= 20;
+  } catch {
+    return false;
+  }
+}
+
+async function latestOrderForPhone(phone: string) {
+  const digits = phone.replace(/\D/g, '');
+  const candidates = Array.from(
+    new Set([phone, digits, `+${digits}`, digits.startsWith('20') ? `0${digits.slice(2)}` : digits]),
+  );
+
+  const customer = await prisma.customers.findFirst({
+    where: { phone: { in: candidates } },
+    select: { id: true },
+  });
+  if (!customer) return null;
+
+  return prisma.orders.findFirst({
+    where: { customer_id: customer.id },
+    orderBy: { created_at: 'desc' },
+    select: { id: true, order_number: true, status: true, total_price: true },
+  });
+}
+
+type ShowcaseProduct = {
+  code: string | null;
+  name: string;
+  sell_price: Prisma.Decimal;
+  availability_mode: string;
+  variants: Array<{
+    color: string;
+    size: string | null;
+    stock_qty: number;
+    reserved_qty: number;
+  }>;
+};
+
+async function loadShowcase(): Promise<ShowcaseProduct[]> {
+  try {
+    return await prisma.products.findMany({
+      // Products without a code still belong in the showcase; the code simply
+      // cannot be used for ordering until the admin fills it in.
+      where: { status: 'active' },
+      orderBy: { id: 'desc' },
+      take: 12,
+      select: {
+        code: true,
+        name: true,
+        sell_price: true,
+        availability_mode: true,
+        variants: {
+          where: { is_active: true },
+          select: { color: true, size: true, stock_qty: true, reserved_qty: true },
+        },
+      },
+    });
+  } catch {
+    return [];
+  }
+}
+
+function findShowcaseProduct(text: string, products: ShowcaseProduct[]): ShowcaseProduct | null {
+  const normalized = normalizeText(text);
+
+  const byCode = products
+    .filter((product) => product.code && normalized.includes(normalizeText(product.code)))
+    .sort(
+      (left, right) =>
+        normalizeText(right.code ?? '').length - normalizeText(left.code ?? '').length,
+    )[0];
+  if (byCode) return byCode;
+
+  const words = normalized
+    .split(/\s+/)
+    .filter((word) => word.length >= 3 && !NAME_STOP_WORDS.has(word));
+  if (!words.length) return null;
+
+  return (
+    products.find((product) => {
+      const name = normalizeText(product.name);
+      return words.some((word) => name.includes(word));
+    }) ?? null
+  );
+}
+
+function showcaseLine(product: ShowcaseProduct): string {
+  const price = moneyToString(money(product.sell_price));
+  const label = product.code ? `${product.code} — ${product.name}` : product.name;
+  return `• ${label} — ${price} ج.م`;
+}
+
+function priceReply(product: ShowcaseProduct): string {
+  const available = product.variants
+    .filter((variant) => variant.stock_qty - variant.reserved_qty > 0)
+    .map((variant) => [variant.color, variant.size].filter(Boolean).join(' '))
+    .slice(0, 10);
+
+  const availability =
+    available.length > 0
+      ? `المتاح: ${available.join('، ')}`
+      : product.availability_mode === 'supplier'
+        ? 'متاح للطلب من المورد — ابعت اللون والمقاس وهنأكد التوفر.'
+        : 'الألوان المتاحة بتتحدّث — ابعت اللون والمقاس وهنأكد لك.';
+
+  const orderHint = product.code
+    ? `للطلب ابعت: ${product.code} + اللون + المقاس + العدد`
+    : 'للطلب ابعت اسم المنتج + اللون + المقاس + العدد، وفريقنا هيأكد الكود معاك.';
+
+  return [
+    product.code ? `${product.code} — ${product.name}` : product.name,
+    `السعر: ${moneyToString(money(product.sell_price))} ج.م`,
+    availability,
+    '',
+    orderHint,
+  ].join('\n');
 }
 
 async function completeOrClarify(input: {
@@ -295,10 +599,6 @@ async function createFromDraft(
 
 function extractAddressFromMessage(text: string): string | null {
   return looksLikeAddress(text) ? extractAddress(text) : null;
-}
-
-function looksLikeOrderQuestion(text: string): boolean {
-  return /(?:بكام|سعر|عندكم|متاح|متوفر|شنط|شنطه|حقيبه|\?|؟)/i.test(text);
 }
 
 /** Inserts the raw event exactly once. Returns false when it is a replay. */

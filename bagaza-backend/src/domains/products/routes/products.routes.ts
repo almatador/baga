@@ -21,6 +21,8 @@ const productImageSchema = z.object({
 
 const productCreateSchema = z.object({
   name: z.string().trim().min(1).max(255),
+  /** Stable code customers type in WhatsApp (BGZ-P12). Optional until publish. */
+  code: z.string().trim().min(2).max(64).optional().nullable(),
   buy_price: z.coerce.number().nonnegative(),
   sell_price: z.coerce.number().nonnegative(),
   size: z.string().trim().min(1).max(50),
