@@ -7,7 +7,7 @@ RUN npm ci
 
 COPY tsconfig.json prisma.config.js ./
 COPY prisma ./prisma
-RUN npx prisma generate
+RUN DATABASE_URL="mysql://build:build@127.0.0.1:3306/build_only" npx prisma generate
 
 COPY src ./src
 COPY public ./public
@@ -27,8 +27,9 @@ RUN npm ci --omit=dev && npm cache clean --force
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/public ./public
 COPY --from=build /app/prisma ./prisma
+COPY --from=build /app/prisma.config.js ./prisma.config.js
 COPY scripts ./scripts
-RUN npx prisma generate && mkdir -p uploads
+RUN DATABASE_URL="mysql://build:build@127.0.0.1:3306/build_only" npx prisma generate && mkdir -p uploads
 
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh

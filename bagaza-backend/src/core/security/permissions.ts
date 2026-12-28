@@ -160,6 +160,9 @@ export function permissionForRoute(
     if (path.endsWith('/return')) return permissionOnly(verb === 'POST', permissions.orders.return);
     if (path.endsWith('/returns')) return permissionOnly(verb === 'GET', permissions.orders.read);
     if (path.endsWith('/assign')) return permissionOnly(verb === 'POST', permissions.orders.assign);
+    if (path.endsWith('/supplier-link')) {
+      return permissionOnly(verb === 'GET', permissions.orders.supplier);
+    }
     if (path.endsWith('/dispatch')) {
       return permissionOnly(verb === 'POST', permissions.orders.updateStatus);
     }
@@ -180,7 +183,9 @@ export function permissionForRoute(
   if (prefix === '/suppliers') {
     if (verb === 'GET') return permissions.suppliers.read;
     if (verb === 'POST' && path.includes('/payments')) return permissions.suppliers.paymentsCreate;
+    if (verb === 'PATCH' && path.endsWith('/status')) return permissions.suppliers.manage;
     if (verb === 'POST' || verb === 'PATCH' || verb === 'PUT') return permissions.suppliers.manage;
+    if (verb === 'DELETE' && path.includes('/products')) return permissions.suppliers.manage;
     return undefined;
   }
 
@@ -193,8 +198,74 @@ export function permissionForRoute(
   }
 
   if (prefix === '/whatsapp') {
-    if (verb === 'GET') return permissions.whatsapp.read;
+    if (path === '/connection' || path.startsWith('/connection/')) {
+      return verb === 'GET' ? permissions.whatsapp.read : permissions.whatsapp.manage;
+    }
+    if (path.includes('/threads/') && path.endsWith('/orders')) {
+      return permissionOnly(verb === 'POST', permissions.orders.create);
+    }
+    if (path.includes('/threads/') && path.endsWith('/customer')) {
+      return permissionOnly(verb === 'POST', permissions.customers.update);
+    }
+    if (verb === 'POST' && path.includes('/threads/') && path.endsWith('/customer/create')) {
+      return permissions.customers.create;
+    }
+    if (path.includes('/threads/') && path.endsWith('/read')) {
+      return permissionOnly(verb === 'POST', permissions.whatsapp.read);
+    }
+    if (path.includes('/threads/') && path.endsWith('/attachments')) {
+      return permissionOnly(verb === 'POST', permissions.whatsapp.send);
+    }
+    if (path.includes('/threads/') && path.endsWith('/notes')) {
+      return verb === 'GET' ? permissions.whatsapp.read : permissions.whatsapp.manage;
+    }
+    if (path.includes('/threads/') && path.includes('/notes/')) {
+      return verb === 'DELETE' ? permissions.whatsapp.manage : undefined;
+    }
+    if (path.includes('/threads/') && path.endsWith('/status')) {
+      return permissionOnly(verb === 'PATCH', permissions.whatsapp.manage);
+    }
+    if (path === '/templates/test-send') {
+      return permissionOnly(verb === 'POST', permissions.whatsapp.send);
+    }
+    if (path === '/templates/status-mappings') {
+      if (verb === 'GET') return permissions.whatsapp.read;
+      if (verb === 'PUT') return permissions.whatsapp.manage;
+      return undefined;
+    }
+    if (verb === 'POST' && path === '/templates/sync') return permissions.whatsapp.manage;
+    if (path === '/templates/local' || path.startsWith('/templates/local/')) {
+      if (verb === 'GET') return permissions.whatsapp.read;
+      if (verb === 'POST' || verb === 'PATCH' || verb === 'PUT' || verb === 'DELETE') {
+        return permissions.whatsapp.manage;
+      }
+      return undefined;
+    }
+    if (path === '/health' || path === '/templates/list') {
+      return verb === 'GET' ? permissions.whatsapp.read : undefined;
+    }
+    if (path === '/automation' || path.startsWith('/automation/')) {
+      if (verb === 'GET') return permissions.whatsapp.read;
+      if (verb === 'POST' || verb === 'PATCH' || verb === 'PUT' || verb === 'DELETE') {
+        return permissions.whatsapp.manage;
+      }
+      return undefined;
+    }
+    if (path === '/quick-replies' || path.startsWith('/quick-replies/')) {
+      if (verb === 'GET') return permissions.whatsapp.read;
+      if (verb === 'POST' || verb === 'PATCH' || verb === 'PUT' || verb === 'DELETE') {
+        return permissions.whatsapp.manage;
+      }
+      return undefined;
+    }
+    if (path.startsWith('/events/') && path.endsWith('/reprocess')) {
+      return permissionOnly(verb === 'POST', permissions.whatsapp.manage);
+    }
+    if (path.startsWith('/messages/') && path.endsWith('/reprocess')) {
+      return permissionOnly(verb === 'POST', permissions.whatsapp.send);
+    }
     if (verb === 'POST' && path.includes('/messages')) return permissions.whatsapp.send;
+    if (verb === 'GET') return permissions.whatsapp.read;
     if (verb === 'POST' || verb === 'PATCH' || verb === 'PUT' || verb === 'DELETE') {
       return permissions.whatsapp.manage;
     }
@@ -252,6 +323,12 @@ export function permissionForRoute(
 
   if (prefix === '/analytics' || prefix === '/dashboard') {
     return verb === 'GET' ? permissions.analytics.read : undefined;
+  }
+
+  // AI Product Studio writes product images, so it reuses product permissions
+  // instead of a new permission that would require reseeding every database.
+  if (prefix === '/ai') {
+    return verb === 'GET' ? permissions.products.read : permissions.products.images;
   }
 
   return undefined;

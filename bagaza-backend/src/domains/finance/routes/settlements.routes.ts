@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import { writeAudit } from '../../../core/audit/index.js';
 import { prisma } from '../../../core/database/index.js';
 import {
   badRequest,
@@ -70,6 +71,17 @@ export async function registerSettlementsRoutes(app: FastifyInstance) {
       },
       { type: 'admin', id: request.auth?.userId ?? null },
     );
+
+    await writeAudit(request, {
+      action: 'settlement.create',
+      entityType: 'cash_settlement',
+      entityId: settlement.id,
+      details: {
+        agent_id: body.agent_id.toString(),
+        amount: amount.toFixed(2),
+        method: body.method,
+      },
+    });
 
     return sendOk(reply, settlement, 201);
   });

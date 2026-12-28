@@ -1,15 +1,29 @@
 import type { FastifyInstance } from 'fastify';
 import bcrypt from 'bcrypt';
 import { z } from 'zod';
+import { writeAudit } from '../../../core/audit/index.js';
 import { prisma } from '../../../core/database/index.js';
 import {
   badRequest,
   conflict,
   idParamSchema,
+  notFound,
   pageArgs,
   paginationSchema,
   sendOk,
 } from '../../../core/http/route-utils.js';
+import {
+  deliverOrder,
+  failDelivery,
+  markPickedUp,
+  type Actor,
+} from '../../orders/services/orders.service.js';
+
+const actorOf = (request: { auth?: { userId?: bigint } }): Actor => ({
+  type: 'admin',
+  id: request.auth?.userId ?? null,
+});
+
 
 const deliveryQuerySchema = paginationSchema.extend({
   status: z
@@ -132,6 +146,13 @@ export async function registerDeliveriesRoutes(app: FastifyInstance) {
       },
     });
 
+    await writeAudit(request, {
+      action: 'delivery_agent.create',
+      entityType: 'delivery_agent',
+      entityId: agent.id,
+      details: { username: agent.username, phone: body.phone, zone: body.zone ?? null },
+    });
+
     return sendOk(reply, agent, 201);
   });
 
@@ -150,6 +171,13 @@ export async function registerDeliveriesRoutes(app: FastifyInstance) {
         ...(body.daily_capacity !== undefined ? { daily_capacity: body.daily_capacity } : {}),
         ...(body.is_active !== undefined ? { is_active: body.is_active } : {}),
       },
+    });
+
+    await writeAudit(request, {
+      action: 'delivery_agent.update',
+      entityType: 'delivery_agent',
+      entityId: agentId,
+      details: body,
     });
 
     return sendOk(reply, profile);
@@ -187,6 +215,86 @@ export async function registerDeliveriesRoutes(app: FastifyInstance) {
       where: { id },
       data: { agent_id: body.agent_id, status: 'assigned', failure_reason: null },
     });
+    await writeAudit(request, {
+      action: 'delivery.reassign',
+      entityType: 'delivery',
+      entityId: id,
+      details: {
+        from_agent_id: current.agent_id.toString(),
+        to_agent_id: body.agent_id.toString(),
+        order_id: delivery.order_id,
+      },
+    });
     return sendOk(reply, delivery);
+  });
+
+  /**
+   * Admin-side delivery transitions use the same order service as the courier
+   * portal, so stock, ledger and order status cannot drift.
+   */
+  app.post('/:id/pickup', async (request, reply) => {
+    const { id } = idParamSchema.parse(request.params);
+    const delivery = await prisma.deliveries.findUnique({ where: { id } });
+    if (!delivery) notFound('Delivery not found');
+    const order = await markPickedUp(delivery.order_id, delivery.agent_id, actorOf(request));
+    await writeAudit(request, {
+      action: 'delivery.pickup',
+      entityType: 'delivery',
+      entityId: id,
+      details: { order_id: delivery.order_id, agent_id: delivery.agent_id.toString() },
+    });
+    return sendOk(reply, order);
+  });
+
+  app.post('/:id/delivered', async (request, reply) => {
+    const { id } = idParamSchema.parse(request.params);
+    const body = z
+      .object({
+        collected_amount: z.union([z.string(), z.number()]).optional().nullable(),
+        proof_url: z.string().trim().max(500).optional().nullable(),
+      })
+      .parse(request.body ?? {});
+    const delivery = await prisma.deliveries.findUnique({ where: { id } });
+    if (!delivery) notFound('Delivery not found');
+    const order = await deliverOrder(
+      delivery.order_id,
+      delivery.agent_id,
+      { collected_amount: body.collected_amount ?? null, proof_url: body.proof_url ?? null },
+      actorOf(request),
+    );
+    await writeAudit(request, {
+      action: 'delivery.delivered',
+      entityType: 'delivery',
+      entityId: id,
+      details: {
+        order_id: delivery.order_id,
+        agent_id: delivery.agent_id.toString(),
+        collected_amount: body.collected_amount ?? null,
+        proof_url: body.proof_url ?? null,
+      },
+    });
+    return sendOk(reply, order);
+  });
+
+  app.post('/:id/failed', async (request, reply) => {
+    const { id } = idParamSchema.parse(request.params);
+    const body = z
+      .object({ reason: z.string().trim().min(3).max(255) })
+      .parse(request.body);
+    const delivery = await prisma.deliveries.findUnique({ where: { id } });
+    if (!delivery) notFound('Delivery not found');
+    const order = await failDelivery(
+      delivery.order_id,
+      delivery.agent_id,
+      body.reason,
+      actorOf(request),
+    );
+    await writeAudit(request, {
+      action: 'delivery.failed',
+      entityType: 'delivery',
+      entityId: id,
+      details: { order_id: delivery.order_id, agent_id: delivery.agent_id.toString(), reason: body.reason },
+    });
+    return sendOk(reply, order);
   });
 }

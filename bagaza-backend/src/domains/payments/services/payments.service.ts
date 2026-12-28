@@ -29,6 +29,25 @@ export const PAYMENT_PROVIDERS = [
 
 export type PaymentProvider = (typeof PAYMENT_PROVIDERS)[number];
 
+export function assertWebhookPaymentMatch(
+  intent: { provider: string; amount: Prisma.Decimal | string | number },
+  provider: PaymentProvider,
+  receivedAmount?: string | number | null,
+) {
+  if (intent.provider !== provider) conflict('Payment provider mismatch for payment intent');
+  if (receivedAmount !== undefined && receivedAmount !== null) {
+    const parsed = parseMoneyInput(receivedAmount);
+    if (!parsed || !parsed.eq(money(intent.amount))) conflict('Payment amount mismatch for payment intent');
+  }
+}
+
+/** New payment intents are only retained for historical prepaid orders. */
+export function assertPaymentIntentAllowed(paymentMethod: string) {
+  if (paymentMethod === 'cod') {
+    conflict('Online payment intents are outside the current COD-only release scope');
+  }
+}
+
 export type CreateIntentInput = {
   provider: PaymentProvider;
   amount?: string | number | null;
@@ -42,6 +61,7 @@ export async function createPaymentIntent(orderId: number, input: CreateIntentIn
     if (order.status === 'cancelled' || order.status === 'returned') {
       conflict(`Cannot take payment for a ${order.status} order`);
     }
+    assertPaymentIntentAllowed(order.payment_method);
 
     const total = money(order.total_price);
     const amount = roundMoney(
@@ -98,11 +118,18 @@ export async function listPaymentIntents(orderId: number) {
  */
 export async function markIntentPaid(
   reference: string,
-  input: { paidAt?: Date | null; payload?: Prisma.InputJsonValue | null; proofUrl?: string | null } = {},
+  input: {
+    paidAt?: Date | null;
+    payload?: Prisma.InputJsonValue | null;
+    proofUrl?: string | null;
+    expectedProvider?: PaymentProvider;
+    expectedAmount?: string | number | null;
+  } = {},
 ) {
   return transaction(async (tx) => {
     const intent = await tx.payment_intents.findUnique({ where: { reference } });
     if (!intent) notFound(`Payment intent ${reference} not found`);
+    if (input.expectedProvider) assertWebhookPaymentMatch(intent, input.expectedProvider, input.expectedAmount);
 
     const claimed = await tx.payment_intents.updateMany({
       where: { id: intent.id, status: { not: 'paid' } },
@@ -180,9 +207,12 @@ export async function markIntentPaid(
   });
 }
 
-export async function markIntentFailed(reference: string, reason?: string | null) {
+export async function markIntentFailed(reference: string, reason?: string | null, expectedProvider?: PaymentProvider) {
   const intent = await prisma.payment_intents.findUnique({ where: { reference } });
   if (!intent) notFound(`Payment intent ${reference} not found`);
+  if (expectedProvider && intent.provider !== expectedProvider) {
+    conflict(`Payment provider mismatch for intent ${reference}`);
+  }
   if (intent.status === 'paid') conflict('A paid intent cannot be marked as failed');
 
   return prisma.payment_intents.update({

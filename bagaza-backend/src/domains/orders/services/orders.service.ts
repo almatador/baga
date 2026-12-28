@@ -1,6 +1,8 @@
 import { randomBytes } from 'node:crypto';
 import { Prisma } from '@prisma/client';
+import { env } from '../../../core/config/env.js';
 import { prisma, transaction } from '../../../core/database/index.js';
+import { AppError } from '../../../core/errors/app-error.js';
 import { badRequest, conflict, notFound } from '../../../core/http/route-utils.js';
 import {
   addMoney,
@@ -18,6 +20,7 @@ import { normalizePhone } from '../../../core/utils/phone.js';
 import {
   assertTransition,
   BLOCKING_SUPPLIER_STATUSES,
+  EDITABLE_STATUSES,
   STOCK_HOLDING_STATUSES,
   type OrderSource,
   type OrderStatus,
@@ -26,8 +29,12 @@ import {
 } from '../constants/order-state.js';
 import { commitSale, receiveStock, releaseStock, reserveStock } from '../../inventory/services/stock.service.js';
 import { accounts, orderPostings, postLedger } from '../../finance/services/ledger.service.js';
-import { queueCustomerStatusMessage } from '../../notifications/services/customer-messages.service.js';
+import {
+  queueCustomerEventMessage,
+  queueCustomerStatusMessage,
+} from '../../notifications/services/customer-messages.service.js';
 import { notify } from '../../notifications/services/notifications.service.js';
+import { codCollectionAmounts } from './cod.service.js';
 
 export type Actor = { type: 'admin' | 'system' | 'agent'; id?: bigint | null };
 
@@ -36,7 +43,23 @@ const ORDER_INCLUDE = {
   order_items: { include: { product_variants: { include: { products: true } } } },
   invoices: true,
   deliveries: { include: { delivery_agents: true } },
-  supplier_confirmations: { orderBy: { requested_at: 'desc' as const } },
+  // Never include the actionable token in generic order payloads. A caller
+  // needs `orders.supplier` and must use GET /orders/:id/supplier-link.
+  supplier_confirmations: {
+    orderBy: { requested_at: 'desc' as const },
+    select: {
+      id: true,
+      order_id: true,
+      supplier_id: true,
+      channel: true,
+      requested_at: true,
+      responded_at: true,
+      response: true,
+      confirmed_price: true,
+      confirmed_qty: true,
+      raw_reply: true,
+    },
+  },
   status_history: { orderBy: { created_at: 'asc' as const } },
 } satisfies Prisma.ordersInclude;
 
@@ -127,6 +150,9 @@ async function resolveCustomer(
 
 export async function createOrder(input: CreateOrderInput, actor: Actor) {
   if (!input.items?.length) badRequest('Order must contain at least one item');
+  if (input.payment_method && input.payment_method !== 'cod') {
+    conflict('Cash on delivery is the only collection method supported for new orders');
+  }
 
   const key = input.idempotency_key?.trim() || null;
   if (key) {
@@ -398,107 +424,390 @@ export async function requestSupplierConfirmation(orderId: number, actor: Actor)
       });
     }
 
-    // TODO(whatsapp-engine): hand the token + product summary to the outbound queue.
-    // The token is returned so the admin UI can send the request manually until the
-    // Baileys worker is live.
+    // The tokenized public link is the supported supplier path while live
+    // WhatsApp delivery is disabled. The token is returned so the admin UI can
+    // copy/share the link; the supplier answers without an admin session.
     return { confirmation, token };
   });
 }
 
-export async function recordSupplierResponse(
-  orderId: number,
-  input: {
-    response: SupplierStatus;
-    confirmed_price?: string | number | null;
-    confirmed_qty?: number | null;
-    raw_reply?: string | null;
-  },
+const SUPPLIER_RESPONSES: readonly SupplierStatus[] = [
+  'available',
+  'available_low_qty',
+  'unavailable',
+  'price_changed',
+  'timeout',
+];
+
+const PUBLIC_CONFIRMATION_TOKEN_RE = /^[a-f0-9]{32}$/;
+
+export type SupplierResponseInput = {
+  response: SupplierStatus;
+  confirmed_price?: string | number | null;
+  confirmed_qty?: number | null;
+  raw_reply?: string | null;
+};
+
+type SupplierConfirmationOrder = {
+  id: number;
+  order_number: string | null;
+  status: string | null;
+  supplier_status: string | null;
+};
+
+type PendingSupplierConfirmation = { id: number };
+
+export type SupplierConfirmationState = 'pending' | 'answered' | 'expired' | 'closed';
+
+/**
+ * A public confirmation link is single-use and time-limited. The link is only
+ * useful while the order can still return to `awaiting_admin`; later lifecycle
+ * states would otherwise attempt an invalid transition.
+ */
+export function supplierConfirmationState(
+  input: { requested_at: Date | string; response: string | null; order_status: string | null },
+  now: Date = new Date(),
+  ttlHours: number = env.SUPPLIER_CONFIRMATION_TTL_HOURS,
+): SupplierConfirmationState {
+  if (input.response) return 'answered';
+  if (!input.order_status || !EDITABLE_STATUSES.includes(input.order_status as OrderStatus)) {
+    return 'closed';
+  }
+
+  const requestedAt = new Date(input.requested_at).getTime();
+  if (!Number.isFinite(requestedAt)) return 'expired';
+
+  return now.getTime() >= requestedAt + ttlHours * 60 * 60 * 1000 ? 'expired' : 'pending';
+}
+
+function assertPendingConfirmation(state: SupplierConfirmationState): void {
+  if (state === 'pending') return;
+
+  const errors: Record<
+    Exclude<SupplierConfirmationState, 'pending'>,
+    { message: string; code: string }
+  > = {
+    answered: {
+      message: 'This supplier confirmation was already answered.',
+      code: 'SUPPLIER_CONFIRMATION_ANSWERED',
+    },
+    expired: {
+      message: 'This supplier confirmation link has expired.',
+      code: 'SUPPLIER_CONFIRMATION_EXPIRED',
+    },
+    closed: {
+      message: 'This order no longer accepts a supplier confirmation.',
+      code: 'SUPPLIER_CONFIRMATION_CLOSED',
+    },
+  };
+
+  const error = errors[state];
+  throw new AppError(error.message, 410, error.code);
+}
+
+function parseSupplierResponseInput(input: SupplierResponseInput) {
+  if (!SUPPLIER_RESPONSES.includes(input.response)) {
+    badRequest('Invalid supplier response');
+  }
+
+  const rawPrice = input.confirmed_price;
+  const confirmedPrice = parseMoneyInput(rawPrice ?? null);
+  if (rawPrice != null && String(rawPrice).trim() !== '' && !confirmedPrice) {
+    badRequest('Invalid confirmed price');
+  }
+  if (confirmedPrice && isNegative(confirmedPrice)) {
+    badRequest('Confirmed price cannot be negative');
+  }
+
+  if (
+    input.confirmed_qty != null &&
+    (!Number.isInteger(input.confirmed_qty) || input.confirmed_qty < 1)
+  ) {
+    badRequest('Confirmed quantity must be a positive integer');
+  }
+
+  const rawReply = input.raw_reply?.trim() ?? null;
+  if (rawReply && rawReply.length > 2000) {
+    badRequest('Supplier reply is too long');
+  }
+
+  return { confirmedPrice, rawReply };
+}
+
+/**
+ * Applies a response to one already-loaded pending confirmation. The CAS update
+ * on `response: null` makes a concurrent admin/public answer safe: exactly one
+ * caller can claim the confirmation, and the order transition follows in the
+ * same transaction.
+ */
+async function applySupplierResponse(
+  tx: Prisma.TransactionClient,
+  order: SupplierConfirmationOrder,
+  pending: PendingSupplierConfirmation,
+  input: SupplierResponseInput,
   actor: Actor,
 ) {
-  const allowed: SupplierStatus[] = [
-    'available',
-    'available_low_qty',
-    'unavailable',
-    'price_changed',
-    'timeout',
-  ];
-  if (!allowed.includes(input.response)) badRequest('Invalid supplier response');
+  const { confirmedPrice, rawReply } = parseSupplierResponseInput(input);
+  const respondedAt = new Date();
+
+  const claimedConfirmation = await tx.supplier_confirmations.updateMany({
+    where: { id: pending.id, response: null },
+    data: {
+      response: input.response,
+      responded_at: respondedAt,
+      confirmed_price: confirmedPrice,
+      confirmed_qty: input.confirmed_qty ?? null,
+      raw_reply: rawReply,
+    },
+  });
+  if (claimedConfirmation.count !== 1) {
+    conflict('Supplier confirmation was already answered');
+  }
+
+  // Price changes are never applied silently — they surface in the Operations Center.
+  if (!order.status) conflict('Order has no lifecycle status');
+  const status = order.status as OrderStatus;
+  const nextStatus: OrderStatus = 'awaiting_admin';
+  if (status !== nextStatus) assertTransition(status, nextStatus);
+
+  const claimedOrder = await tx.orders.updateMany({
+    where: { id: order.id, status },
+    data: {
+      status: nextStatus,
+      supplier_status: input.response,
+      updated_at: respondedAt,
+    },
+  });
+  if (claimedOrder.count !== 1) {
+    conflict('Order status changed while recording the supplier response');
+  }
+
+  await recordHistory(tx, {
+    orderId: order.id,
+    field: 'status',
+    from: status,
+    to: nextStatus,
+    actor,
+  });
+  await recordHistory(tx, {
+    orderId: order.id,
+    field: 'supplier_status',
+    from: order.supplier_status,
+    to: input.response,
+    actor,
+    reason: rawReply ?? undefined,
+  });
+
+  if (input.response === 'unavailable' || input.response === 'price_changed') {
+    await notify(
+      {
+        type: input.response === 'unavailable' ? 'supplier_unavailable' : 'system',
+        title: `المورد رد على ${order.order_number ?? order.id}`,
+        body:
+          input.response === 'unavailable'
+            ? 'المنتج غير متوفر لدى المورد'
+            : `السعر اتغير${confirmedPrice ? ` إلى ${moneyToString(confirmedPrice)} ج.م` : ''}`,
+        refType: 'order',
+        refId: order.id,
+      },
+      tx,
+    );
+  }
+
+  return { respondedAt, nextStatus };
+}
+
+export async function recordSupplierResponse(
+  orderId: number,
+  input: SupplierResponseInput,
+  actor: Actor,
+  options: { confirmationId?: number } = {},
+) {
+  // Validate before opening a transaction so malformed payloads never reach the DB.
+  parseSupplierResponseInput(input);
 
   return transaction(async (tx) => {
     const order = await tx.orders.findUnique({ where: { id: orderId } });
     if (!order) notFound('Order not found');
 
     const pending = await tx.supplier_confirmations.findFirst({
-      where: { order_id: orderId, response: null },
+      where: {
+        order_id: orderId,
+        response: null,
+        ...(options.confirmationId ? { id: options.confirmationId } : {}),
+      },
       orderBy: { requested_at: 'desc' },
     });
     if (!pending) conflict('No pending supplier confirmation for this order');
 
-    const confirmedPrice = parseMoneyInput(input.confirmed_price ?? null);
-
-    await tx.supplier_confirmations.update({
-      where: { id: pending.id },
-      data: {
-        response: input.response,
-        responded_at: new Date(),
-        confirmed_price: confirmedPrice,
-        confirmed_qty: input.confirmed_qty ?? null,
-        raw_reply: input.raw_reply ?? null,
-      },
-    });
-
-    // Price changes are never applied silently — they surface in the Operations Center.
-    const status = order.status as OrderStatus;
-    const nextStatus: OrderStatus =
-      status === 'awaiting_admin' ? 'awaiting_admin' : 'awaiting_admin';
-
-    if (status !== nextStatus) assertTransition(status, nextStatus);
-
-    const claimed = await tx.orders.updateMany({
-      where: { id: orderId, status },
-      data: {
-        status: nextStatus,
-        supplier_status: input.response,
-        updated_at: new Date(),
-      },
-    });
-    if (claimed.count !== 1) {
-      conflict('Order status changed while recording the supplier response');
-    }
-
-    await recordHistory(tx, {
-      orderId,
-      field: 'status',
-      from: status,
-      to: nextStatus,
-      actor,
-    });
-    await recordHistory(tx, {
-      orderId,
-      field: 'supplier_status',
-      from: order.supplier_status,
-      to: input.response,
-      actor,
-      reason: input.raw_reply ?? undefined,
-    });
-
-    if (input.response === 'unavailable' || input.response === 'price_changed') {
-      await notify(
-        {
-          type: input.response === 'unavailable' ? 'supplier_unavailable' : 'system',
-          title: `المورد رد على ${order.order_number ?? order.id}`,
-          body:
-            input.response === 'unavailable'
-              ? 'المنتج غير متوفر لدى المورد'
-              : `السعر اتغير${confirmedPrice ? ` إلى ${moneyToString(confirmedPrice)} ج.م` : ''}`,
-          refType: 'order',
-          refId: order.id,
-        },
-        tx,
-      );
-    }
+    await applySupplierResponse(tx, order, pending, input, actor);
 
     return tx.orders.findUnique({ where: { id: orderId }, include: ORDER_INCLUDE });
+  });
+}
+
+const SUPPLIER_CONFIRMATION_PUBLIC_SELECT = {
+  id: true,
+  order_id: true,
+  requested_at: true,
+  response: true,
+  suppliers: { select: { name: true } },
+  orders: {
+    select: {
+      id: true,
+      order_number: true,
+      status: true,
+      supplier_status: true,
+      order_items: {
+        select: {
+          quantity: true,
+          product_variants: {
+            select: {
+              color: true,
+              size: true,
+              products: { select: { name: true, code: true } },
+            },
+          },
+        },
+      },
+    },
+  },
+} satisfies Prisma.supplier_confirmationsSelect;
+
+/**
+ * Public supplier view. It is deliberately limited to the order reference,
+ * supplier name and item variants; customer name, phone, address and prices are
+ * never exposed to a token holder.
+ */
+export async function getSupplierConfirmationByToken(token: string, now: Date = new Date()) {
+  if (!PUBLIC_CONFIRMATION_TOKEN_RE.test(token)) notFound('Supplier confirmation not found');
+
+  const confirmation = await prisma.supplier_confirmations.findUnique({
+    where: { token },
+    select: SUPPLIER_CONFIRMATION_PUBLIC_SELECT,
+  });
+  if (!confirmation) notFound('Supplier confirmation not found');
+
+  assertPendingConfirmation(
+    supplierConfirmationState(
+      {
+        requested_at: confirmation.requested_at,
+        response: confirmation.response,
+        order_status: confirmation.orders.status,
+      },
+      now,
+    ),
+  );
+
+  return {
+    orderNumber: confirmation.orders.order_number,
+    supplierName: confirmation.suppliers.name,
+    requestedAt: confirmation.requested_at,
+    items: confirmation.orders.order_items.map((item) => ({
+      productName: item.product_variants?.products?.name ?? null,
+      productCode: item.product_variants?.products?.code ?? null,
+      color: item.product_variants?.color ?? null,
+      size: item.product_variants?.size ?? null,
+      quantity: item.quantity,
+    })),
+  };
+}
+
+/**
+ * The actionable token is only disclosed to operators with `orders.supplier`.
+ * Generic order payloads deliberately exclude it, so this endpoint is the one
+ * place that can hand out a copyable link.
+ */
+export async function getSupplierConfirmationLink(orderId: number, now: Date = new Date()) {
+  const order = await prisma.orders.findUnique({
+    where: { id: orderId },
+    select: {
+      id: true,
+      status: true,
+      supplier_confirmations: {
+        where: { response: null },
+        orderBy: { requested_at: 'desc' },
+        take: 1,
+        select: {
+          id: true,
+          token: true,
+          requested_at: true,
+          suppliers: { select: { name: true } },
+        },
+      },
+    },
+  });
+  if (!order) notFound('Order not found');
+
+  const pending = order.supplier_confirmations[0];
+  if (!pending) notFound('No pending supplier confirmation');
+
+  const state = supplierConfirmationState(
+    {
+      requested_at: pending.requested_at,
+      response: null,
+      order_status: order.status,
+    },
+    now,
+  );
+  if (state !== 'pending') assertPendingConfirmation(state);
+
+  return {
+    token: pending.token,
+    supplierName: pending.suppliers.name,
+    requestedAt: pending.requested_at,
+    expiresAt: new Date(
+      new Date(pending.requested_at).getTime() + env.SUPPLIER_CONFIRMATION_TTL_HOURS * 60 * 60 * 1000,
+    ),
+  };
+}
+
+export async function respondToSupplierConfirmationByToken(
+  token: string,
+  input: SupplierResponseInput,
+  actor: Actor,
+  now: Date = new Date(),
+) {
+  if (!PUBLIC_CONFIRMATION_TOKEN_RE.test(token)) notFound('Supplier confirmation not found');
+  parseSupplierResponseInput(input);
+
+  return transaction(async (tx) => {
+    const confirmation = await tx.supplier_confirmations.findUnique({
+      where: { token },
+      select: {
+        id: true,
+        requested_at: true,
+        response: true,
+        orders: {
+          select: { id: true, order_number: true, status: true, supplier_status: true },
+        },
+      },
+    });
+    if (!confirmation) notFound('Supplier confirmation not found');
+
+    assertPendingConfirmation(
+      supplierConfirmationState({
+        requested_at: confirmation.requested_at,
+        response: confirmation.response,
+        order_status: confirmation.orders.status,
+      }, now),
+    );
+
+    const result = await applySupplierResponse(
+      tx,
+      confirmation.orders,
+      { id: confirmation.id },
+      input,
+      actor,
+    );
+
+    return {
+      orderId: confirmation.orders.id,
+      orderNumber: confirmation.orders.order_number,
+      status: result.nextStatus,
+      supplierStatus: input.response,
+      respondedAt: result.respondedAt,
+    };
   });
 }
 
@@ -752,6 +1061,12 @@ export async function assignAgent(orderId: number, agentId: bigint, actor: Actor
         actor_id: actor.id ?? null,
       },
     });
+    await queueCustomerEventMessage(tx, {
+      orderId,
+      event: 'courier_assigned',
+      idempotencyKey: `courier-assigned:${orderId}:${agentId}`,
+      message: 'تم تعيين مندوب لتوصيل طلبك. هيتواصل معاك لتنسيق الاستلام.',
+    });
 
     return delivery;
   });
@@ -827,11 +1142,7 @@ export async function deliverOrder(
     }
 
     const total = money(order.total_price);
-    const collected = parseMoneyOr(input.collected_amount, total);
-    if (isNegative(collected)) badRequest('Collected amount cannot be negative');
-    if (collected.gt(total)) {
-      badRequest(`Collected amount ${collected.toFixed(2)} exceeds order total ${total.toFixed(2)}`);
-    }
+    const { collected } = codCollectionAmounts(total, input.collected_amount);
 
     const paymentStatus = collected.gte(total) ? 'paid' : 'cod_pending';
 
@@ -884,6 +1195,14 @@ export async function deliverOrder(
       actor,
       reason: `Collected ${collected.toFixed(2)} of ${total.toFixed(2)}`,
     });
+    if (collected.gt(ZERO)) {
+      await queueCustomerEventMessage(tx, {
+        orderId,
+        event: 'cod_collected',
+        idempotencyKey: `cod-collected:${orderId}`,
+        message: `تم تأكيد تحصيل ${collected.toFixed(2)} ج.م من طلبك.`,
+      });
+    }
 
     return tx.orders.findUnique({ where: { id: orderId }, include: ORDER_INCLUDE });
   });
@@ -926,6 +1245,12 @@ export async function failDelivery(
       },
       tx,
     );
+    await queueCustomerEventMessage(tx, {
+      orderId,
+      event: 'delivery_failed',
+      idempotencyKey: `delivery-failed:${orderId}:${status}`,
+      message: `تعذر توصيل طلبك رقم ${order.order_number ?? order.id}. سيتواصل معك فريقنا لتنسيق محاولة أخرى.`,
+    });
 
     if (status === 'out_for_delivery') {
       const claimed = await tx.orders.updateMany({

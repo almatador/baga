@@ -38,6 +38,46 @@ describe('auth service hardening', () => {
     expect(prisma.$queryRaw).not.toHaveBeenCalled();
   });
 
+  it('rejects malformed signed tenant claims before querying the database', async () => {
+    const { verifyAccessToken } = await import('../src/domains/auth/services/auth.service.js');
+    for (const tid of ['0', '-1', '1.5', 'abc', '01']) {
+      const token = jwt.sign(
+        { type: 'access', sub: '1', sid: '1', tid },
+        process.env.JWT_SECRET!,
+        { algorithm: 'HS256' },
+      );
+      await expect(verifyAccessToken(token)).rejects.toMatchObject({ statusCode: 401 });
+    }
+    expect(prisma.$queryRaw).not.toHaveBeenCalled();
+  });
+
+  it('propagates a valid signed tenant claim to the auth context', async () => {
+    const { verifyAccessToken } = await import('../src/domains/auth/services/auth.service.js');
+    const future = new Date(Date.now() + 60_000);
+    prisma.$queryRaw
+      .mockResolvedValueOnce([{
+        id: 2n,
+        username: 'admin',
+        email: null,
+        password_hash: 'hash',
+        status: 'active',
+        failed_login_count: 0,
+        locked_until: null,
+      }])
+      .mockResolvedValueOnce([]);
+    const token = jwt.sign(
+      { type: 'access', sub: '2', sid: '3', tid: '15' },
+      process.env.JWT_SECRET!,
+      { algorithm: 'HS256', expiresIn: 60 },
+    );
+    const context = await verifyAccessToken(token);
+    expect(context).toMatchObject({
+      userId: 2n,
+      sessionId: 3n,
+      tenantId: 15n,
+    });
+  });
+
   it('rejects expired JWTs without leaking verification details', async () => {
     const { verifyAccessToken } = await import('../src/domains/auth/services/auth.service.js');
     const token = jwt.sign(

@@ -1,8 +1,16 @@
-import 'dotenv/config';
-import { randomBytes } from 'node:crypto';
 import bcrypt from 'bcrypt';
 import { PrismaClient } from '@prisma/client';
 import { allPermissionNames, permissions } from '../src/core/security/permissions.js';
+import { assertPrismaSeedSafe } from '../scripts/prisma-migration-gate.mjs';
+
+// Seeding writes roles, permissions and an admin account. Require the same
+// explicit staging target gate as Prisma CLI database mutation commands.
+assertPrismaSeedSafe(process.env);
+
+const seedAdminPassword = process.env.SEED_ADMIN_PASSWORD;
+if (!seedAdminPassword || seedAdminPassword.length < 16) {
+  throw new Error('A staging admin password of at least 16 characters must be injected through a protected environment.');
+}
 
 const prisma = new PrismaClient();
 
@@ -55,16 +63,12 @@ async function main() {
   const username = process.env.SEED_ADMIN_USERNAME ?? 'admin';
   const existing = await prisma.auth_users.findUnique({ where: { username } });
 
-  let generatedPassword: string | undefined;
   if (!existing) {
-    const password = process.env.SEED_ADMIN_PASSWORD ?? randomBytes(12).toString('base64url');
-    if (!process.env.SEED_ADMIN_PASSWORD) generatedPassword = password;
-
     const user = await prisma.auth_users.create({
       data: {
         username,
         email: process.env.SEED_ADMIN_EMAIL ?? null,
-        password_hash: await bcrypt.hash(password, 12),
+        password_hash: await bcrypt.hash(seedAdminPassword, 12),
         status: 'active',
       },
     });
@@ -80,11 +84,7 @@ async function main() {
   console.log(`roles       : ${Object.keys(ROLES).join(', ')}`);
   console.log(`admin user  : ${username}`);
 
-  if (generatedPassword) {
-    console.log('\n  INITIAL ADMIN PASSWORD (shown once):');
-    console.log(`  ${generatedPassword}`);
-    console.log('\n  Copy it now, then change it after first login.');
-  } else if (existing) {
+  if (existing) {
     console.log('admin user already existed — password left unchanged.');
   }
 
@@ -92,8 +92,8 @@ async function main() {
 }
 
 main()
-  .catch((error) => {
-    console.error('Seed failed:', error);
+  .catch(() => {
+    console.error('Seed failed. Details were suppressed to prevent credential or database-detail disclosure.');
     process.exitCode = 1;
   })
   .finally(() => prisma.$disconnect());

@@ -3,7 +3,7 @@ import bcrypt from 'bcrypt';
 import jwt, { type JwtPayload } from 'jsonwebtoken';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '../../../core/database/index.js';
-import { serviceUnavailable, unauthorized } from '../../../core/http/route-utils.js';
+import { badRequest, serviceUnavailable, unauthorized } from '../../../core/http/route-utils.js';
 import { env } from '../../../core/config/index.js';
 
 const ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
@@ -37,6 +37,7 @@ type SessionRecord = {
 export type AuthContext = {
   userId: bigint;
   sessionId: bigint;
+  tenantId?: bigint;
   roles: string[];
   permissions: string[];
 };
@@ -133,6 +134,54 @@ export async function logout(context: AuthContext) {
   await auditSecurityEvent('auth.logout', context.userId.toString(), { sessionId: context.sessionId.toString() });
 }
 
+export async function changePassword(
+  context: AuthContext,
+  input: { currentPassword: string; newPassword: string },
+) {
+  if (input.currentPassword === input.newPassword) {
+    badRequest('New password must differ from the current password');
+  }
+
+  const [user] = await executeAuthSql(() => prisma.$queryRaw<AuthUserRecord[]>`
+    SELECT id, username, email, password_hash, status, failed_login_count, locked_until
+    FROM auth_users
+    WHERE id = ${context.userId}
+    LIMIT 1
+  `);
+  if (!user) unauthorized('Invalid access token');
+
+  const validPassword = await bcrypt.compare(input.currentPassword, user.password_hash);
+  if (!validPassword) {
+    await auditSecurityEvent('auth.change_password_failed', context.userId.toString(), {
+      reason: 'invalid_current_password',
+    });
+    badRequest('Current password is incorrect');
+  }
+
+  const nextHash = await bcrypt.hash(input.newPassword, 12);
+  const now = new Date();
+  await runAuthTransaction(async (tx) => {
+    const updated = await tx.$executeRaw`
+      UPDATE auth_users
+      SET password_hash = ${nextHash}, failed_login_count = 0, locked_until = NULL, updated_at = ${now}
+      WHERE id = ${context.userId}
+    `;
+    if (updated !== 1) unauthorized('Invalid access token');
+
+    await tx.$executeRaw`
+      UPDATE auth_sessions
+      SET revoked_at = ${now}, updated_at = ${now}
+      WHERE user_id = ${context.userId} AND revoked_at IS NULL AND id <> ${context.sessionId}
+    `;
+  });
+
+  await auditSecurityEvent('auth.change_password', context.userId.toString(), {
+    sessionId: context.sessionId.toString(),
+    otherSessionsRevoked: true,
+  });
+  return { changed: true };
+}
+
 export async function verifyAccessToken(token: string): Promise<AuthContext> {
   let payload: string | JwtPayload;
   try {
@@ -154,6 +203,14 @@ export async function verifyAccessToken(token: string): Promise<AuthContext> {
     unauthorized('Invalid access token');
   }
 
+  let tenantId: bigint | undefined;
+  if (payload.tid !== undefined) {
+    if (typeof payload.tid !== 'string' || !isPositiveIntegerString(payload.tid)) {
+      unauthorized('Invalid access token');
+    }
+    tenantId = BigInt(payload.tid);
+  }
+
   const userId = BigInt(payload.sub);
   const sessionId = BigInt(payload.sid);
 
@@ -170,7 +227,12 @@ export async function verifyAccessToken(token: string): Promise<AuthContext> {
   enforceUserCanLogin(user);
 
   const grants = await loadUserGrants(userId);
-  return { userId, sessionId, ...grants };
+  return {
+    userId,
+    sessionId,
+    ...(tenantId === undefined ? {} : { tenantId }),
+    ...grants,
+  };
 }
 
 export async function getMe(context: AuthContext) {

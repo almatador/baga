@@ -1,5 +1,10 @@
 import type { Prisma } from '@prisma/client';
 import { money, moneyToString } from '../../../core/utils/money.js';
+import { approvedTemplatesFromEnv } from '../../whatsapp/services/outbox.service.js';
+import {
+  normalizeTemplateStatus,
+  orderStatusMappingKey,
+} from '../../whatsapp/services/control-center.policy.js';
 
 /**
  * Customer-facing order updates.
@@ -77,39 +82,138 @@ export async function queueCustomerStatusMessage(
   if (!STATUS_MESSAGES[input.status]) return;
 
   try {
+    if (!(await statusNotificationsEnabled(tx))) return;
+    const template = await resolveStatusTemplate(tx, input.status);
+
     const order = await tx.orders.findUnique({
       where: { id: input.orderId },
       select: {
         id: true,
         order_number: true,
         total_price: true,
+        customer_id: true,
         customers: { select: { phone: true } },
       },
     });
     if (!order?.customers?.phone) return;
+    const thread = await tx.whatsapp_threads.findFirst({
+      where: { customer_id: order.customer_id },
+      orderBy: { last_message_at: 'desc' },
+      select: { id: true },
+    });
 
     const body = buildCustomerStatusMessage(input.status, {
       id: order.id,
       orderNumber: order.order_number,
       total: order.total_price,
     });
-    if (!body) return;
+    if (!template && !body) return;
 
-    await tx.whatsapp_messages.create({
-      data: {
+    const idempotencyKey = `order-status:${order.id}:${input.status}`;
+    await tx.whatsapp_messages.upsert({
+      where: { idempotency_key: idempotencyKey },
+      update: {},
+      create: {
+        thread_id: thread?.id ?? null,
+        customer_id: order.customer_id,
         phone: order.customers.phone,
-        message: body,
-        sender: 'bot',
-        status: 'pending',
-        metadata: {
-          kind: 'order_status',
-          order_id: order.id,
-          status: input.status,
-        },
+        message: template ? `قالب WhatsApp: ${template.name}` : body!,
+        ...(template ? { message_type: 'template' as const } : {}),
+        sender: 'system',
+        direction: 'outbound',
+        status: 'queued',
+        idempotency_key: idempotencyKey,
+        metadata: template
+          ? {
+              kind: 'order_status',
+              order_id: order.id,
+              status: input.status,
+              template: { name: template.name, language: template.language, components: [] },
+            }
+          : { kind: 'order_status', order_id: order.id, status: input.status },
       },
     });
-  } catch (error) {
+  } catch {
     // The status transition is the business fact; the message is a side effect.
-    console.warn('[customer-messages] could not queue status update:', error);
+    console.warn('[customer-messages] could not queue status update.');
+  }
+}
+
+/** Automation settings (006) are optional; default enabled when absent. */
+async function statusNotificationsEnabled(tx: Prisma.TransactionClient): Promise<boolean> {
+  try {
+    const settings = await tx.whatsapp_automation_settings.findFirst({
+      select: { order_status_notifications_enabled: true },
+    });
+    return settings?.order_status_notifications_enabled !== false;
+  } catch {
+    return true;
+  }
+}
+
+/** Returns an env-approved mapped template only when status mapping is usable. */
+async function resolveStatusTemplate(
+  tx: Prisma.TransactionClient,
+  status: string,
+): Promise<{ name: string; language: string } | null> {
+  const key = orderStatusMappingKey(status);
+  if (!key) return null;
+  try {
+    const mapping = await tx.whatsapp_status_template_map.findUnique({
+      where: { status_key: key },
+      include: {
+        templates: { select: { name: true, language: true, status: true } },
+      },
+    });
+    const template = mapping?.templates;
+    if (!template) return null;
+    if (normalizeTemplateStatus(template.status) !== 'Approved') return null;
+    const approved = approvedTemplatesFromEnv().some(
+      (item) => item.name === template.name && item.language === template.language,
+    );
+    if (!approved) return null;
+    return { name: template.name, language: template.language };
+  } catch {
+    return null;
+  }
+}
+
+export async function queueCustomerEventMessage(
+  tx: Prisma.TransactionClient,
+  input: { orderId: number; event: string; idempotencyKey: string; message: string },
+): Promise<void> {
+  try {
+    const order = await tx.orders.findUnique({
+      where: { id: input.orderId },
+      select: {
+        id: true,
+        customer_id: true,
+        customers: { select: { phone: true } },
+      },
+    });
+    if (!order?.customers?.phone) return;
+    const thread = await tx.whatsapp_threads.findFirst({
+      where: { customer_id: order.customer_id },
+      orderBy: { last_message_at: 'desc' },
+      select: { id: true },
+    });
+
+    await tx.whatsapp_messages.upsert({
+      where: { idempotency_key: input.idempotencyKey },
+      update: {},
+      create: {
+        thread_id: thread?.id ?? null,
+        customer_id: order.customer_id,
+        phone: order.customers.phone,
+        message: input.message,
+        sender: 'system',
+        direction: 'outbound',
+        status: 'queued',
+        idempotency_key: input.idempotencyKey,
+        metadata: { kind: input.event, order_id: order.id },
+      },
+    });
+  } catch {
+    console.warn('[customer-messages] could not queue order event.');
   }
 }

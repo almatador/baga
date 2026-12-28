@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import type { Prisma } from '@prisma/client';
 import { z } from 'zod';
+import { writeAudit } from '../../../core/audit/index.js';
 import { prisma } from '../../../core/database/index.js';
 import {
   badRequest,
@@ -30,6 +31,12 @@ const productCreateSchema = z.object({
   category_id: z.number().int().positive().optional().nullable(),
   quantity: z.number().int().nonnegative().optional(),
   supplier_id: z.coerce.bigint().positive().optional().nullable(),
+  brand: z.string().trim().max(100).optional().nullable(),
+  material: z.string().trim().max(100).optional().nullable(),
+  promotional_price: z.coerce.number().nonnegative().optional().nullable(),
+  availability_mode: z.enum(['stock', 'supplier']).optional(),
+  status: z.enum(['active', 'draft', 'archived', 'published']).optional(),
+  republish_interval_hours: z.number().int().positive().max(720).optional().nullable(),
   images: z.array(productImageSchema).max(20).optional(),
 });
 
@@ -39,6 +46,7 @@ const productQuerySchema = paginationSchema.extend({
   min_price: z.coerce.number().nonnegative().optional(),
   max_price: z.coerce.number().nonnegative().optional(),
   in_stock: z.coerce.boolean().optional(),
+  status: z.enum(['active', 'draft', 'archived', 'published']).optional(),
   sortBy: z.enum(['id', 'created_at', 'sell_price', 'quantity', 'name']).default('created_at'),
 });
 
@@ -49,6 +57,7 @@ export async function registerProductsRoutes(app: FastifyInstance) {
       ...(query.q ? { name: { contains: query.q } } : {}),
       ...(query.category_id ? { category_id: query.category_id } : {}),
       ...(query.in_stock ? { quantity: { gt: 0 } } : {}),
+      ...(query.status ? { status: query.status } : {}),
       ...((query.min_price !== undefined || query.max_price !== undefined)
         ? {
             sell_price: {
@@ -91,6 +100,12 @@ export async function registerProductsRoutes(app: FastifyInstance) {
       },
       include: { categories: true, product_images: true },
     });
+    await writeAudit(request, {
+      action: 'product.create',
+      entityType: 'product',
+      entityId: product.id,
+      details: { code: product.code, name: product.name, images: images?.length ?? 0 },
+    });
     return sendOk(reply, product, 201);
   });
 
@@ -106,14 +121,46 @@ export async function registerProductsRoutes(app: FastifyInstance) {
       },
       include: { categories: true, product_images: true },
     });
+    await writeAudit(request, {
+      action: 'product.update',
+      entityType: 'product',
+      entityId: id,
+      details: {
+        fields: Object.keys(body),
+        images_replaced: images ? images.length : 0,
+      },
+    });
     return sendOk(reply, product);
   });
 
   app.delete('/:id', async (request, reply) => {
     const { id } = idParamSchema.parse(request.params);
-    const linkedOrders = await prisma.orders.count({ where: { product_id: id } });
-    if (linkedOrders > 0) conflict('Product has orders and cannot be deleted safely');
+    const variants = await prisma.product_variants.findMany({
+      where: { product_id: id },
+      select: { id: true },
+    });
+    const variantIds = variants.map((variant) => variant.id);
+
+    const [linkedOrders, linkedItems, supplierOrders, reservations] = await prisma.$transaction([
+      prisma.orders.count({ where: { product_id: id } }),
+      prisma.order_items.count({ where: { variant_id: { in: variantIds } } }),
+      prisma.supplier_orders.count({ where: { product_id: id } }),
+      prisma.reservations.count({ where: { product_id: id } }),
+    ]);
+
+    if (linkedOrders + linkedItems + supplierOrders + reservations > 0) {
+      conflict(
+        'Product has order, supplier or reservation history. Archive it (status=archived) instead of deleting it',
+      );
+    }
+
     const product = await prisma.products.delete({ where: { id } });
+    await writeAudit(request, {
+      action: 'product.delete',
+      entityType: 'product',
+      entityId: id,
+      details: { code: product.code, name: product.name },
+    });
     return sendOk(reply, product);
   });
 
@@ -123,6 +170,12 @@ export async function registerProductsRoutes(app: FastifyInstance) {
     const exists = await prisma.products.count({ where: { id } });
     if (!exists) badRequest('Product does not exist');
     const image = await prisma.product_images.create({ data: { ...data, product_id: id } });
+    await writeAudit(request, {
+      action: 'product.image_add',
+      entityType: 'product_image',
+      entityId: image.id,
+      details: { product_id: id, url: image.url },
+    });
     return sendOk(reply, image, 201);
   });
 
@@ -151,6 +204,13 @@ export async function registerProductsRoutes(app: FastifyInstance) {
       },
     });
 
+    await writeAudit(request, {
+      action: 'product.image_upload',
+      entityType: 'product_image',
+      entityId: image.id,
+      details: { product_id: id, url: image.url },
+    });
+
     return sendOk(reply, image, 201);
   });
 
@@ -162,6 +222,12 @@ export async function registerProductsRoutes(app: FastifyInstance) {
     if (!existing) notFound('Product image not found');
     const image = await prisma.product_images.delete({ where: { id: params.imageId } });
     await deleteImageByUrl(existing.url);
+    await writeAudit(request, {
+      action: 'product.image_delete',
+      entityType: 'product_image',
+      entityId: params.imageId,
+      details: { product_id: params.id, url: existing.url },
+    });
     return sendOk(reply, image);
   });
 
@@ -183,7 +249,7 @@ export async function registerProductsRoutes(app: FastifyInstance) {
     const product = await prisma.products.findUnique({ where: { id } });
     if (!product) notFound('Product not found');
 
-    return prisma.$transaction(async (tx) => {
+    const variant = await prisma.$transaction(async (tx) => {
       const exists = await tx.product_variants.findFirst({
         where: { product_id: id, color: body.color, size: body.size ?? '' },
       });
@@ -218,8 +284,23 @@ export async function registerProductsRoutes(app: FastifyInstance) {
         });
       }
 
-      return sendOk(reply, variant, 201);
+      return variant;
     });
+
+    await writeAudit(request, {
+      action: 'product.variant_create',
+      entityType: 'product_variant',
+      entityId: variant.id,
+      details: {
+        product_id: id,
+        sku: variant.sku,
+        color: variant.color,
+        size: variant.size,
+        stock_qty: variant.stock_qty,
+      },
+    });
+
+    return sendOk(reply, variant, 201);
   });
 
   app.patch('/:id/variants/:variantId', async (request, reply) => {
@@ -245,6 +326,12 @@ export async function registerProductsRoutes(app: FastifyInstance) {
         ...(body.is_active !== undefined ? { is_active: body.is_active } : {}),
       },
     });
+    await writeAudit(request, {
+      action: 'product.variant_update',
+      entityType: 'product_variant',
+      entityId: params.variantId,
+      details: { product_id: params.id, fields: Object.keys(body), values: body },
+    });
     return sendOk(reply, variant);
   });
 
@@ -263,6 +350,12 @@ export async function registerProductsRoutes(app: FastifyInstance) {
       await prisma.products.update({
         where: { id },
         data: { status: 'published', updated_at: new Date() },
+      });
+      await writeAudit(request, {
+        action: 'product.publish',
+        entityType: 'product',
+        entityId: id,
+        details: { code: broadcast.code, images: broadcast.images.length },
       });
     }
 

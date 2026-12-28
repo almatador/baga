@@ -1,14 +1,37 @@
 /**
- * Smoke test: boots the real Fastify app against the real database.
- * Usage: npx tsx scripts/smoke-auth.ts <password>
+ * Smoke test: boots the Fastify app only against an explicitly verified Staging database.
+ * The password is read from a protected environment or hidden terminal prompt.
  */
-import { buildApp } from '../src/app.js';
+import { randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { readSecret } from './secure-prompt.js';
+import { verifyStagingIdentity } from './staging-safety.js';
 
-const password = process.argv[2];
-if (!password) {
-  console.error('Usage: npx tsx scripts/smoke-auth.ts <admin-password>');
-  process.exit(1);
-}
+if (process.argv.length > 2) throw new Error('Do not pass passwords or options as command-line arguments.');
+const env = process.env;
+if (
+  env.BAGAZA_ENVIRONMENT !== 'STAGING'
+  || env.STAGING_CREDENTIALS_STAGING_ONLY !== 'true'
+  || env.DOTENV_CONFIG_PATH
+  || /dotenv/i.test(env.NODE_OPTIONS ?? '')
+  || /(?:^|\s)(?:-r|--require|--import)(?:=|\s)/i.test(env.NODE_OPTIONS ?? '')
+) throw new Error('Explicit Staging identity and a clean, non-preloaded environment are required.');
+const productionHosts = (env.PRODUCTION_DATABASE_HOSTS ?? '').split(',');
+verifyStagingIdentity({
+  stagingUrl: env.STAGING_DATABASE_URL,
+  configuredUrl: env.DATABASE_URL,
+  expectedHost: env.STAGING_EXPECTED_HOST,
+  expectedPort: env.STAGING_EXPECTED_PORT,
+  expectedSchema: env.STAGING_EXPECTED_SCHEMA,
+  expectedDbUser: env.STAGING_EXPECTED_DB_USER,
+  expectedEnvironment: env.STAGING_EXPECTED_ENVIRONMENT,
+  productionHosts,
+});
+const password = env.STAGING_ADMIN_PASSWORD || await readSecret('Staging admin password: ');
+if (!password) throw new Error('A Staging admin password is required.');
+env.DOTENV_CONFIG_PATH = path.join(tmpdir(), `bagaza-empty-env-${randomUUID()}`);
+const { buildApp } = await import('../src/app.js');
 
 const app = await buildApp();
 const results: Array<[string, boolean, string]> = [];

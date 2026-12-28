@@ -10,6 +10,7 @@ const { prisma } = vi.hoisted(() => ({
       count: vi.fn(),
       findUnique: vi.fn(),
       findUniqueOrThrow: vi.fn(),
+      update: vi.fn(),
       updateMany: vi.fn(),
     },
     product_images: {
@@ -96,10 +97,27 @@ const { prisma } = vi.hoisted(() => ({
     supplier_orders: {
       create: vi.fn(),
       findUnique: vi.fn(),
+      findMany: vi.fn(),
+      update: vi.fn(),
+      updateMany: vi.fn(),
+    },
+    suppliers: {
+      findUnique: vi.fn(),
       update: vi.fn(),
       updateMany: vi.fn(),
     },
     supplier_payments: {
+      create: vi.fn(),
+      findMany: vi.fn(),
+    },
+    supplier_debts: {
+      findMany: vi.fn(),
+    },
+    supplier_products: {
+      findUnique: vi.fn(),
+      create: vi.fn(),
+    },
+    audit_logs: {
       create: vi.fn(),
     },
     conversation_state: {
@@ -180,6 +198,7 @@ beforeEach(() => {
     if (typeof arg === 'function') return arg(prisma);
     return Promise.all(arg);
   });
+  prisma.suppliers.updateMany.mockResolvedValue({ count: 1 });
 });
 
 describe('products and categories routes', () => {
@@ -262,6 +281,28 @@ describe('products and categories routes', () => {
 });
 
 describe('orders and inventory routes', () => {
+  it('rejects new prepaid orders under the approved COD-only release scope', async () => {
+    const app = await buildTestApp();
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/orders',
+      payload: {
+        customer: { phone: '01012345678' },
+        payment_method: 'prepaid',
+        items: [{ variant_id: 1, quantity: 1 }],
+      },
+    });
+
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toMatchObject({
+      success: false,
+      error: { code: 'CONFLICT', message: 'Cash on delivery is the only collection method supported for new orders' },
+    });
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    await app.close();
+  });
+
   it('creates an order through variants and mirrors the first item into legacy columns', async () => {
     const app = await buildTestApp();
     prisma.customers.findUnique.mockResolvedValue({ id: 1, phone: '+201012345678', address: null });
@@ -400,6 +441,106 @@ describe('orders and inventory routes', () => {
 });
 
 describe('suppliers, conversations, and distribution routes', () => {
+  it('rejects a new supplier order for an inactive supplier', async () => {
+    const app = await buildTestApp();
+    prisma.suppliers.findUnique.mockResolvedValue({ is_active: false });
+    prisma.suppliers.updateMany.mockResolvedValue({ count: 0 });
+    const response = await app.inject({
+      method: 'POST', url: '/suppliers/orders',
+      payload: { supplier_id: '1', reservation_id: 1, product_id: 1, quantity: 1, buy_price: 50 },
+    });
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error.message).toMatch(/Inactive suppliers/);
+    expect(prisma.supplier_orders.create).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it('rejects a new product link for an inactive supplier', async () => {
+    const app = await buildTestApp();
+    prisma.suppliers.findUnique.mockResolvedValue({ id: 1n, is_active: false });
+    prisma.products.findUnique.mockResolvedValue({ id: 2, supplier_id: null });
+    const response = await app.inject({ method: 'POST', url: '/suppliers/1/products', payload: { product_id: 2 } });
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error.message).toMatch(/Inactive suppliers/);
+    await app.close();
+  });
+
+  it('accepts an active supplier for a new order and product link', async () => {
+    const app = await buildTestApp();
+    prisma.suppliers.findUnique.mockResolvedValue({ id: 1n, is_active: true });
+    prisma.supplier_orders.create.mockResolvedValue({ id: 21, supplier_id: 1n });
+    const order = await app.inject({
+      method: 'POST', url: '/suppliers/orders',
+      payload: { supplier_id: '1', reservation_id: 1, product_id: 1, quantity: 1, buy_price: 50 },
+    });
+    expect(order.statusCode).toBe(201);
+    prisma.suppliers.findUnique.mockResolvedValue({ id: 1n, is_active: true });
+    prisma.products.findUnique.mockResolvedValue({ id: 2, supplier_id: null });
+    prisma.supplier_products.findUnique.mockResolvedValue(null);
+    prisma.supplier_products.create.mockResolvedValue({ supplier_id: 1n, product_id: 2 });
+    const link = await app.inject({ method: 'POST', url: '/suppliers/1/products', payload: { product_id: 2 } });
+    expect(link.statusCode).toBe(201);
+    await app.close();
+  });
+
+  it('allows operations on an existing open supplier order after supplier deactivation', async () => {
+    const app = await buildTestApp();
+    prisma.supplier_orders.findUnique.mockResolvedValue({
+      id: 10, supplier_id: 1n, total_cost: 100, paid_amount: 40, remaining_amount: 60, status: 'confirmed',
+    });
+    prisma.supplier_orders.updateMany.mockResolvedValue({ count: 1 });
+    prisma.supplier_payments.create.mockResolvedValue({ id: 11, amount: 20 });
+    const response = await app.inject({
+      method: 'POST', url: '/suppliers/payments',
+      payload: { supplier_id: '1', supplier_order_id: 10, amount: 20, payment_method: 'cash' },
+    });
+    expect(response.statusCode).toBe(201);
+    expect(prisma.supplier_orders.updateMany).toHaveBeenCalledOnce();
+    await app.close();
+  });
+
+  it('keeps historical supplier payments and debts visible in supplier details', async () => {
+    const app = await buildTestApp();
+    const historical = {
+      id: 1n, name: 'Historical', is_active: false,
+      supplier_orders: [], supplier_payments: [{ id: 7 }], supplier_debts: [{ id: 8 }],
+      supplier_products: [], confirmations: [],
+    };
+    prisma.suppliers.findUnique.mockResolvedValue(historical);
+    const response = await app.inject({ method: 'GET', url: '/suppliers/1' });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().data.supplier_payments).toHaveLength(1);
+    expect(response.json().data.supplier_debts).toHaveLength(1);
+    await app.close();
+  });
+
+  it('audits authorized supplier activation and deactivation', async () => {
+    const app = await buildTestApp();
+    prisma.suppliers.findUnique.mockResolvedValue({ id: 1n, is_active: true });
+    prisma.suppliers.update.mockResolvedValue({ id: 1n, is_active: false });
+    const response = await app.inject({ method: 'PATCH', url: '/suppliers/1/status', payload: { is_active: false } });
+    expect(response.statusCode).toBe(200);
+    expect(prisma.audit_logs.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ action: 'supplier.deactivate', entity_type: 'supplier', entity_id: '1' }),
+    }));
+    prisma.suppliers.findUnique.mockResolvedValue({ id: 1n, is_active: false });
+    prisma.suppliers.update.mockResolvedValue({ id: 1n, is_active: true });
+    const activated = await app.inject({ method: 'PATCH', url: '/suppliers/1/status', payload: { is_active: true } });
+    expect(activated.statusCode).toBe(200);
+    expect(prisma.audit_logs.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ action: 'supplier.activate', entity_type: 'supplier', entity_id: '1' }),
+    }));
+    await app.close();
+  });
+
+  it('does not authorize supplier status changes for read-only users', async () => {
+    const { permissionForRoute } = await import('../src/core/security/permissions.js');
+    expect(permissionForRoute('/suppliers', 'PATCH', '/1/status')).toBe('suppliers.manage');
+    expect(['suppliers.read', 'supplier_payments.create']).not.toContain(
+      permissionForRoute('/suppliers', 'PATCH', '/1/status'),
+    );
+  });
+
   it('rejects supplier orders where paid amount exceeds total cost', async () => {
     const app = await buildTestApp();
 

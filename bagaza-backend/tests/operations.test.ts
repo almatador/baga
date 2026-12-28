@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { toCsv } from '../src/core/utils/csv.js';
 import { detectImageType } from '../src/domains/products/services/upload.service.js';
 import {
+  assertWebhookPaymentMatch,
+  assertPaymentIntentAllowed,
   signWebhookPayload,
   verifyWebhookSignature,
 } from '../src/domains/payments/services/payments.service.js';
@@ -11,6 +13,8 @@ import {
   looksLikeAddress,
 } from '../src/domains/whatsapp/services/conversation.service.js';
 import { phoneFromJid } from '../src/domains/whatsapp/services/inbound.service.js';
+import { codCollectionAmounts } from '../src/domains/orders/services/cod.service.js';
+import { money } from '../src/core/utils/money.js';
 
 describe('payment webhook signatures', () => {
   const secret = 'a-very-secret-webhook-key';
@@ -32,6 +36,21 @@ describe('payment webhook signatures', () => {
     expect(verifyWebhookSignature(body, signature, 'another-secret')).toBe(false);
     expect(verifyWebhookSignature(body, 'deadbeef', secret)).toBe(false);
     expect(verifyWebhookSignature(body, undefined, secret)).toBe(false);
+  });
+
+  it('matches provider and supplied amount against the payment intent', () => {
+    const intent = { provider: 'paymob', amount: '75.00' };
+    expect(() => assertWebhookPaymentMatch(intent, 'paymob', '75.00')).not.toThrow();
+    expect(() => assertWebhookPaymentMatch(intent, 'stripe', '75.00')).toThrow(/provider mismatch/i);
+    expect(() => assertWebhookPaymentMatch(intent, 'paymob', '74.99')).toThrow(/amount mismatch/i);
+    expect(() => assertWebhookPaymentMatch(intent, 'paymob', 'bad')).toThrow(/amount mismatch/i);
+  });
+});
+
+describe('COD-only payment scope', () => {
+  it('blocks new online payment intents for COD orders and retains legacy prepaid handling', () => {
+    expect(() => assertPaymentIntentAllowed('cod')).toThrow(/COD-only release scope/i);
+    expect(() => assertPaymentIntentAllowed('prepaid')).not.toThrow();
   });
 });
 
@@ -98,5 +117,24 @@ describe('conversation helpers', () => {
     expect(phoneFromJid('201012345678@s.whatsapp.net')).toBe('+201012345678');
     expect(phoneFromJid('201012345678:12@s.whatsapp.net')).toBe('+201012345678');
     expect(phoneFromJid('123@g.us')).toBeNull();
+  });
+});
+
+describe('COD collection amounts', () => {
+  it('defaults to full collection and computes no remaining balance', () => {
+    const amounts = codCollectionAmounts(money('125.00'));
+    expect(amounts.collected.toFixed(2)).toBe('125.00');
+    expect(amounts.uncollected.toFixed(2)).toBe('0.00');
+  });
+
+  it('tracks partial or zero collection as a remaining customer receivable', () => {
+    expect(codCollectionAmounts(money('125.00'), '80.25').uncollected.toFixed(2)).toBe('44.75');
+    expect(codCollectionAmounts(money('125.00'), 0).uncollected.toFixed(2)).toBe('125.00');
+  });
+
+  it('rejects negative, over-total, and malformed collection values', () => {
+    expect(() => codCollectionAmounts(money('125.00'), -1)).toThrow(/cannot be negative/i);
+    expect(() => codCollectionAmounts(money('125.00'), 125.01)).toThrow(/exceeds order total/i);
+    expect(() => codCollectionAmounts(money('125.00'), 'invalid')).toThrow(/invalid collected amount/i);
   });
 });

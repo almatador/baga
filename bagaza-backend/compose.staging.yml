@@ -1,0 +1,22 @@
+services:
+  mysql-staging:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: ${STAGING_EXPECTED_SCHEMA:?Set a disposable staging schema name}
+      MYSQL_USER: ${STAGING_DB_USER:?Set a staging-only DB user}
+      MYSQL_PASSWORD: ${STAGING_DB_PASSWORD:?Set a staging-only DB password}
+      MYSQL_ROOT_PASSWORD: ${STAGING_DB_ROOT_PASSWORD:?Set a local-only root password}
+    ports:
+      - "127.0.0.1:${STAGING_MYSQL_PORT:-3307}:3306"
+    volumes:
+      - bagaza_mysql_staging:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$${MYSQL_ROOT_PASSWORD}\" mysqladmin ping -h 127.0.0.1 -u root --silent"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+volumes:
+  bagaza_mysql_staging:
+    name: ${STAGING_VOLUME_NAME:?Set a unique disposable staging volume name}

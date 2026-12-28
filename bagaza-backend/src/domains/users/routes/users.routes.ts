@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import bcrypt from 'bcrypt';
 import { z } from 'zod';
 import { prisma } from '../../../core/database/index.js';
+import { writeAudit } from '../../../core/audit/index.js';
 import {
   badRequest,
   bigIdParamSchema,
@@ -77,10 +78,21 @@ export async function registerUsersRoutes(app: FastifyInstance) {
 
   app.get('/roles', async (_request, reply) => {
     const roles = await prisma.auth_roles.findMany({
-      select: { name: true, description: true, _count: { select: { user_roles: true } } },
+      select: {
+        name: true,
+        description: true,
+        _count: { select: { user_roles: true } },
+        role_permissions: { select: { permissions: { select: { name: true } } } },
+      },
       orderBy: { name: 'asc' },
     });
-    return sendOk(reply, roles);
+    return sendOk(
+      reply,
+      roles.map(({ role_permissions, ...role }) => ({
+        ...role,
+        permissions: role_permissions.map((row) => row.permissions.name).sort(),
+      })),
+    );
   });
 
   app.post('/', async (request, reply) => {
@@ -106,6 +118,13 @@ export async function registerUsersRoutes(app: FastifyInstance) {
         user_roles: { create: roles.map((role) => ({ role_id: role.id })) },
       },
       select: { id: true, username: true, email: true, status: true, created_at: true },
+    });
+
+    await writeAudit(request, {
+      action: 'user.create',
+      entityType: 'auth_user',
+      entityId: user.id,
+      details: { username: user.username, roles: body.roles },
     });
 
     return sendOk(reply, { ...user, roles: body.roles }, 201);
@@ -157,6 +176,18 @@ export async function registerUsersRoutes(app: FastifyInstance) {
         data: { revoked_at: new Date() },
       });
     }
+
+    await writeAudit(request, {
+      action: 'user.update',
+      entityType: 'auth_user',
+      entityId: id,
+      details: {
+        email: body.email,
+        status: body.status,
+        roles: body.roles,
+        password_changed: Boolean(body.password),
+      },
+    });
 
     return sendOk(reply, updated);
   });

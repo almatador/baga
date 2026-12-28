@@ -32,7 +32,15 @@ export async function registerCustomersRoutes(app: FastifyInstance) {
     const { id } = idParamSchema.parse(request.params);
     const customer = await prisma.customers.findUnique({
       where: { id },
-      include: { orders: true, conversation_state: true },
+      include: {
+        orders: {
+          include: {
+            payment_intents: { select: { id: true, provider: true, reference: true, amount: true, status: true, paid_at: true, created_at: true } },
+          },
+          orderBy: { created_at: 'desc' },
+        },
+        conversation_state: true,
+      },
     });
     if (!customer) notFound('Customer not found');
     return sendOk(reply, customer);

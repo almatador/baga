@@ -3,6 +3,7 @@ import type { FastifyError, FastifyReply, FastifyRequest } from 'fastify';
 import { ZodError } from 'zod';
 import { logger } from '../logger/index.js';
 import { AppError } from './app-error.js';
+import { safeErrorContext } from './safe-error.js';
 
 export function errorHandler(
   error: FastifyError | Error,
@@ -12,10 +13,21 @@ export function errorHandler(
   const mapped = mapError(error);
 
   if (mapped.statusCode >= 500) {
-    logger.error({ err: error, requestId: request.id }, 'Request failed');
+    logger.error(
+      {
+        ...safeErrorContext(error),
+        requestId: request.id,
+        statusCode: mapped.statusCode,
+        code: mapped.code,
+        method: request.method,
+        route: request.routeOptions?.url,
+      },
+      'Request failed',
+    );
   } else {
     logger.warn(
       {
+        ...safeErrorContext(error),
         requestId: request.id,
         statusCode: mapped.statusCode,
         code: mapped.code,
@@ -89,6 +101,14 @@ function mapError(error: unknown) {
         statusCode: 503,
         code: 'DATABASE_UNAVAILABLE',
         message: 'Database is temporarily unavailable',
+      };
+    }
+
+    if (error.code === 'P2021' || error.code === 'P2022') {
+      return {
+        statusCode: 503,
+        code: 'SCHEMA_NOT_READY',
+        message: 'The database schema has not been upgraded for this feature',
       };
     }
   }

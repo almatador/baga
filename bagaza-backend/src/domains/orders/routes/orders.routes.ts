@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
+import { writeAudit } from '../../../core/audit/index.js';
 import { idParamSchema, paginationSchema, sendOk, conflict } from '../../../core/http/route-utils.js';
 import type { Actor } from '../services/orders.service.js';
 import {
@@ -9,6 +10,7 @@ import {
   cancelOrder,
   createOrder,
   getOrder,
+  getSupplierConfirmationLink,
   listOrderReturns,
   listOrders,
   markPickedUp,
@@ -83,7 +85,7 @@ const returnSchema = z.object({
 
 const supplierResponseSchema = z.object({
   response: z.enum(['available', 'available_low_qty', 'unavailable', 'price_changed', 'timeout']),
-  confirmed_price: z.union([z.string(), z.number()]).optional().nullable(),
+  confirmed_price: z.union([z.string().trim().max(24), z.number()]).optional().nullable(),
   confirmed_qty: z.number().int().positive().optional().nullable(),
   raw_reply: z.string().trim().max(2000).optional().nullable(),
 });
@@ -116,6 +118,13 @@ export async function registerOrdersRoutes(app: FastifyInstance) {
     return sendOk(reply, await getOrder(id));
   });
 
+  // The supplier token is intentionally absent from every order payload. Only
+  // operators with `orders.supplier` may retrieve the copyable link.
+  app.get('/:id/supplier-link', async (request, reply) => {
+    const { id } = idParamSchema.parse(request.params);
+    return sendOk(reply, await getSupplierConfirmationLink(id));
+  });
+
   app.post('/', async (request, reply) => {
     const body = createSchema.parse(request.body);
     const headerKey = request.headers['idempotency-key'];
@@ -127,6 +136,16 @@ export async function registerOrdersRoutes(app: FastifyInstance) {
       },
       actorOf(request),
     );
+    await writeAudit(request, {
+      action: result.replayed ? 'order.create_replayed' : 'order.create',
+      entityType: 'order',
+      entityId: result.order.id,
+      details: {
+        order_number: result.order.order_number,
+        source: result.order.source,
+        total: String(result.order.total_price),
+      },
+    });
     return sendOk(reply, result.order, result.replayed ? 200 : 201);
   });
 
@@ -174,7 +193,14 @@ export async function registerOrdersRoutes(app: FastifyInstance) {
   app.patch('/:id', async (request, reply) => {
     const { id } = idParamSchema.parse(request.params);
     const body = advanceSchema.parse(request.body);
-    return sendOk(reply, await advanceStatus(id, body.status, actorOf(request), body.reason));
+    const order = await advanceStatus(id, body.status, actorOf(request), body.reason);
+    await writeAudit(request, {
+      action: 'order.status',
+      entityType: 'order',
+      entityId: id,
+      details: { status: body.status, reason: body.reason ?? null },
+    });
+    return sendOk(reply, order);
   });
 
   app.post('/:id/approve', async (request, reply) => {
@@ -183,13 +209,26 @@ export async function registerOrdersRoutes(app: FastifyInstance) {
     const order = await approveOrder(id, actorOf(request), {
       markPrepaidAsPaid: body.mark_prepaid_as_paid,
     });
+    await writeAudit(request, {
+      action: 'order.approve',
+      entityType: 'order',
+      entityId: id,
+      details: { mark_prepaid_as_paid: Boolean(body.mark_prepaid_as_paid) },
+    });
     return sendOk(reply, order);
   });
 
   app.post('/:id/cancel', async (request, reply) => {
     const { id } = idParamSchema.parse(request.params);
     const body = cancelSchema.parse(request.body);
-    return sendOk(reply, await cancelOrder(id, body.reason, actorOf(request)));
+    const order = await cancelOrder(id, body.reason, actorOf(request));
+    await writeAudit(request, {
+      action: 'order.cancel',
+      entityType: 'order',
+      entityId: id,
+      details: { reason: body.reason },
+    });
+    return sendOk(reply, order);
   });
 
   /**
@@ -199,7 +238,19 @@ export async function registerOrdersRoutes(app: FastifyInstance) {
   app.post('/:id/return', async (request, reply) => {
     const { id } = idParamSchema.parse(request.params);
     const body = returnSchema.parse(request.body);
-    return sendOk(reply, await returnOrder(id, body, actorOf(request)), 201);
+    const result = await returnOrder(id, body, actorOf(request));
+    await writeAudit(request, {
+      action: 'order.return',
+      entityType: 'order',
+      entityId: id,
+      details: {
+        reason: body.reason,
+        restock: body.restock ?? true,
+        refund_amount: body.refund_amount ?? null,
+        refund_source: body.refund_source ?? null,
+      },
+    });
+    return sendOk(reply, result, 201);
   });
 
   app.get('/:id/returns', async (request, reply) => {
@@ -210,25 +261,55 @@ export async function registerOrdersRoutes(app: FastifyInstance) {
   app.post('/:id/supplier-request', async (request, reply) => {
     const { id } = idParamSchema.parse(request.params);
     const result = await requestSupplierConfirmation(id, actorOf(request));
+    await writeAudit(request, {
+      action: 'order.supplier_request',
+      entityType: 'order',
+      entityId: id,
+    });
     return sendOk(reply, result, 201);
   });
 
   app.post('/:id/supplier-response', async (request, reply) => {
     const { id } = idParamSchema.parse(request.params);
     const body = supplierResponseSchema.parse(request.body);
-    return sendOk(reply, await recordSupplierResponse(id, body, actorOf(request)));
+    const result = await recordSupplierResponse(id, body, actorOf(request));
+    await writeAudit(request, {
+      action: 'order.supplier_response',
+      entityType: 'order',
+      entityId: id,
+      details: {
+        response: body.response,
+        confirmed_price: body.confirmed_price ?? null,
+        confirmed_qty: body.confirmed_qty ?? null,
+      },
+    });
+    return sendOk(reply, result);
   });
 
   app.post('/:id/assign', async (request, reply) => {
     const { id } = idParamSchema.parse(request.params);
     const body = assignSchema.parse(request.body);
-    return sendOk(reply, await assignAgent(id, body.agent_id, actorOf(request)));
+    const result = await assignAgent(id, body.agent_id, actorOf(request));
+    await writeAudit(request, {
+      action: 'order.assign',
+      entityType: 'order',
+      entityId: id,
+      details: { agent_id: body.agent_id.toString() },
+    });
+    return sendOk(reply, result);
   });
 
   app.post('/:id/dispatch', async (request, reply) => {
     const { id } = idParamSchema.parse(request.params);
     const order = await getOrder(id);
     if (!order.deliveries) conflict('Assign a delivery agent before dispatching this order');
-    return sendOk(reply, await markPickedUp(id, order.deliveries.agent_id, actorOf(request)));
+    const result = await markPickedUp(id, order.deliveries.agent_id, actorOf(request));
+    await writeAudit(request, {
+      action: 'order.dispatch',
+      entityType: 'order',
+      entityId: id,
+      details: { agent_id: String(order.deliveries.agent_id) },
+    });
+    return sendOk(reply, result);
   });
 }

@@ -126,6 +126,9 @@ model customers {
   customer_intents      customer_intents[]
   customer_interactions customer_interactions[]
   orders                orders[]
+  whatsapp_messages     whatsapp_messages[]
+  whatsapp_threads      whatsapp_threads[]
+  whatsapp_events       whatsapp_events[]
 }
 
 model distribution_attempts {
@@ -301,6 +304,7 @@ model orders {
   deliveries            deliveries?
   returns               order_returns[]
   payment_intents       payment_intents[]
+  whatsapp_thread_orders whatsapp_thread_orders[]
 
   @@index([status], map: "idx_orders_status")
   @@index([payment_status], map: "idx_orders_payment_status")
@@ -523,13 +527,17 @@ model supplier_products {
 model suppliers {
   id                BigInt              @id
   name              String              @db.VarChar(100)
+  is_active         Boolean             @default(true)
   created_at        DateTime            @default(now()) @db.Timestamp(0)
+  updated_at        DateTime            @default(now()) @updatedAt @db.DateTime(0)
   reservations      reservations[]
   supplier_debts    supplier_debts[]
   supplier_orders   supplier_orders[]
   supplier_payments supplier_payments[]
   supplier_products supplier_products[]
   confirmations     supplier_confirmations[]
+
+  @@index([is_active], map: "idx_suppliers_is_active")
 }
 
 model whatsapp_archive {
@@ -553,19 +561,104 @@ model whatsapp_groups {
   orders orders[]
 }
 
+model whatsapp_threads {
+  id               Int       @id @default(autoincrement())
+  chat_jid         String    @unique(map: "uniq_whatsapp_threads_chat_jid") @db.VarChar(100)
+  phone            String?   @unique(map: "uniq_whatsapp_threads_phone") @db.VarChar(20)
+  is_group         Boolean   @default(false)
+  customer_id      Int?
+  display_name     String?   @db.VarChar(255)
+  status           String    @default("open") @db.VarChar(20)
+  last_message_at  DateTime? @db.DateTime(0)
+  last_inbound_at  DateTime? @db.DateTime(0)
+  last_outbound_at DateTime? @db.DateTime(0)
+  unread_count     Int       @default(0)
+  created_at       DateTime  @default(now()) @db.DateTime(0)
+  updated_at       DateTime  @default(now()) @updatedAt @db.DateTime(0)
+  customers        customers? @relation(fields: [customer_id], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "fk_whatsapp_threads_customer")
+  messages         whatsapp_messages[]
+  thread_orders    whatsapp_thread_orders[]
+  events           whatsapp_events[]
+  internal_notes   whatsapp_internal_notes[]
+  attachment_queue whatsapp_attachment_queue[]
+
+  @@index([customer_id, last_message_at], map: "idx_whatsapp_threads_customer_last")
+  @@index([last_message_at], map: "idx_whatsapp_threads_last_message")
+  @@index([status, unread_count], map: "idx_whatsapp_threads_status_unread")
+}
+
+model whatsapp_thread_orders {
+  id         Int       @id @default(autoincrement())
+  thread_id  Int
+  order_id   Int
+  created_at DateTime  @default(now()) @db.DateTime(0)
+  threads    whatsapp_threads @relation(fields: [thread_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_whatsapp_thread_orders_thread")
+  orders     orders    @relation(fields: [order_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_whatsapp_thread_orders_order")
+
+  @@unique([thread_id, order_id], map: "uniq_whatsapp_thread_orders_pair")
+  @@index([order_id], map: "idx_whatsapp_thread_orders_order")
+}
+
 model whatsapp_messages {
-  id           Int                             @id @default(autoincrement())
-  phone        String?                         @db.VarChar(50)
-  message      String                          @db.Text
-  message_type whatsapp_messages_message_type? @default(text)
-  sender       whatsapp_messages_sender
-  status       whatsapp_messages_status?       @default(pending)
-  created_at   DateTime                        @default(now()) @db.Timestamp(0)
-  metadata     Json?
+  id                   Int                             @id @default(autoincrement())
+  thread_id            Int?
+  customer_id          Int?
+  phone                String?                         @db.VarChar(50)
+  message              String                          @db.Text
+  message_type         whatsapp_messages_message_type? @default(text)
+  sender               whatsapp_messages_sender
+  direction            whatsapp_messages_direction      @default(outbound)
+  status               whatsapp_messages_status?       @default(queued)
+  provider_message_id  String?                         @unique(map: "uniq_whatsapp_messages_provider_id") @db.VarChar(128)
+  idempotency_key      String?                         @unique(map: "uniq_whatsapp_messages_idempotency") @db.VarChar(80)
+  attempts             Int                             @default(0)
+  next_attempt_at      DateTime?                       @db.DateTime(0)
+  locked_at            DateTime?                       @db.DateTime(0)
+  lock_token            String?                         @db.VarChar(64)
+  error_code           String?                         @db.VarChar(40)
+  error_message        String?                         @db.VarChar(500)
+  accepted_at          DateTime?                       @db.DateTime(0)
+  sent_at              DateTime?                       @db.DateTime(0)
+  delivered_at         DateTime?                       @db.DateTime(0)
+  read_at              DateTime?                       @db.DateTime(0)
+  failed_at            DateTime?                       @db.DateTime(0)
+  last_status_at       DateTime?                       @db.DateTime(0)
+  content_redacted_at  DateTime?                       @db.DateTime(0)
+  delivery_redacted_at DateTime?                       @db.DateTime(0)
+  created_at           DateTime                        @default(now()) @db.Timestamp(0)
+  updated_at           DateTime                        @default(now()) @updatedAt @db.DateTime(0)
+  metadata             Json?
+  threads              whatsapp_threads?               @relation(fields: [thread_id], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "fk_whatsapp_messages_thread")
+  customers            customers?                      @relation(fields: [customer_id], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "fk_whatsapp_messages_customer")
+  delivery_attempts    whatsapp_delivery_attempts[]
 
   @@index([created_at], map: "idx_created_at")
   @@index([phone], map: "idx_phone")
   @@index([sender], map: "idx_sender")
+  @@index([thread_id, created_at], map: "idx_whatsapp_messages_thread_created")
+  @@index([customer_id, created_at], map: "idx_whatsapp_messages_customer_created")
+  @@index([status, next_attempt_at], map: "idx_whatsapp_messages_queue")
+  @@index([direction, status, created_at], map: "idx_whatsapp_messages_direction_status")
+}
+
+model whatsapp_delivery_attempts {
+  id                  BigInt    @id @default(autoincrement())
+  message_id          Int
+  attempt_no          Int
+  outcome             String    @db.VarChar(20)
+  provider_message_id String?   @db.VarChar(128)
+  error_code          String?   @db.VarChar(40)
+  http_status         Int?
+  started_at          DateTime  @db.DateTime(0)
+  finished_at         DateTime? @db.DateTime(0)
+  latency_ms          Int?
+  created_at          DateTime  @default(now()) @db.DateTime(0)
+  delivery_redacted_at DateTime? @db.DateTime(0)
+  messages            whatsapp_messages @relation(fields: [message_id], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_whatsapp_delivery_attempts_message")
+
+  @@unique([message_id, attempt_no], map: "uniq_whatsapp_delivery_attempt_message_attempt")
+  @@index([message_id, created_at], map: "idx_whatsapp_delivery_attempt_message_created")
+  @@index([outcome, created_at], map: "idx_whatsapp_delivery_attempt_outcome_created")
 }
 
 model whatsapp_settings {
@@ -631,6 +724,8 @@ enum whatsapp_messages_message_type {
   text
   image
   media_group
+  template
+  system
 }
 
 enum whatsapp_settings_session_status {
@@ -653,6 +748,8 @@ enum supplier_payments_payment_method {
 enum whatsapp_messages_sender {
   user
   bot
+  agent
+  system
 }
 
 enum messages_message_type {
@@ -671,9 +768,21 @@ enum supplier_debts_status {
 }
 
 enum whatsapp_messages_status {
-  sent
-  failed
   pending
+  queued
+  sending
+  accepted
+  sent
+  delivered
+  read
+  failed
+  unknown
+  received
+}
+
+enum whatsapp_messages_direction {
+  inbound
+  outbound
 }
 
 enum supplier_orders_status {
@@ -737,6 +846,8 @@ model auth_users {
   sessions           auth_sessions[]
   user_roles         auth_user_roles[]
   delivery_profile   delivery_agents?
+  automation_rules_created automation_rules[] @relation("automation_rules_created_by")
+  automation_rules_updated automation_rules[] @relation("automation_rules_updated_by")
 
   @@index([status], map: "idx_auth_users_status")
   @@index([locked_until], map: "idx_auth_users_locked_until")
@@ -1012,19 +1123,125 @@ model whatsapp_sessions {
 }
 
 model whatsapp_events {
-  id            BigInt    @id @default(autoincrement())
-  wa_message_id String    @unique @db.VarChar(120)
-  direction     String    @db.VarChar(10)
-  chat_jid      String?   @db.VarChar(100)
-  sender_jid    String?   @db.VarChar(100)
-  payload       Json?
-  processed_at  DateTime? @db.DateTime(0)
-  error         String?   @db.Text
-  created_at    DateTime  @default(now()) @db.DateTime(0)
+  id              BigInt    @id @default(autoincrement())
+  wa_message_id   String    @unique @db.VarChar(120)
+  event_key       String?   @unique(map: "uniq_whatsapp_events_event_key") @db.Char(64)
+  event_type      String    @default("message") @db.VarChar(20)
+  direction       String    @db.VarChar(10)
+  chat_jid        String?   @db.VarChar(100)
+  sender_jid      String?   @db.VarChar(100)
+  thread_id       Int?
+  customer_id     Int?
+  payload         Json?
+  status          String    @default("pending") @db.VarChar(20)
+  attempts        Int       @default(0)
+  next_attempt_at DateTime? @db.DateTime(0)
+  locked_at       DateTime? @db.DateTime(0)
+  lock_token      String?   @db.VarChar(64)
+  redacted_at     DateTime? @db.DateTime(0)
+  processed_at    DateTime? @db.DateTime(0)
+  error           String?   @db.Text
+  created_at      DateTime  @default(now()) @db.DateTime(0)
+  threads         whatsapp_threads? @relation(fields: [thread_id], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "fk_whatsapp_events_thread")
+  customers       customers? @relation(fields: [customer_id], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "fk_whatsapp_events_customer")
 
   @@index([created_at], map: "idx_wa_events_created")
+  @@index([status, next_attempt_at], map: "idx_wa_events_queue")
+  @@index([event_type, created_at], map: "idx_wa_events_type_created")
+  @@index([thread_id, created_at], map: "idx_wa_events_thread_created")
+  @@index([customer_id, created_at], map: "idx_wa_events_customer_created")
 }
 
+
+model automation_rules {
+  id                 BigInt             @id @default(autoincrement())
+  rule_key           String             @unique(map: "uniq_automation_rules_key") @db.VarChar(100)
+  name               String             @db.VarChar(150)
+  description        String?            @db.VarChar(500)
+  trigger_type       String             @db.VarChar(80)
+  conditions         Json?
+  actions            Json
+  status             String             @default("draft") @db.VarChar(20)
+  revision           Int                @default(1)
+  activation_generation Int              @default(0)
+  cooldown_seconds   Int                @default(300)
+  max_attempts       Int                @default(5)
+  retry_base_seconds Int                @default(30)
+  retry_cap_seconds  Int                @default(900)
+  created_by         BigInt?
+  updated_by         BigInt?
+  created_at         DateTime           @default(now()) @db.DateTime(0)
+  updated_at         DateTime           @default(now()) @updatedAt @db.DateTime(0)
+  created_user       auth_users?        @relation("automation_rules_created_by", fields: [created_by], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  updated_user       auth_users?        @relation("automation_rules_updated_by", fields: [updated_by], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  runs               automation_runs[]
+
+  @@index([status, trigger_type, updated_at], map: "idx_automation_rules_status_trigger_updated")
+  @@index([created_by, updated_at], map: "idx_automation_rules_created_updated")
+}
+
+model automation_events {
+  id                BigInt             @id @default(autoincrement())
+  event_key         String             @unique(map: "uniq_automation_events_key") @db.Char(64)
+  event_type        String             @db.VarChar(80)
+  event_version     Int                @default(1)
+  entity_type       String             @db.VarChar(64)
+  entity_id         String             @db.VarChar(100)
+  payload           Json?
+  rule_set_snapshot Json?
+  status            String             @default("queued") @db.VarChar(20)
+  delivery_attempts Int                @default(0)
+  max_delivery_attempts Int             @default(5)
+  next_attempt_at   DateTime           @default(now()) @db.DateTime(0)
+  lease_token       String?            @db.Char(36)
+  lease_expires_at  DateTime?          @db.DateTime(0)
+  received_at       DateTime           @default(now()) @db.DateTime(0)
+  processed_at      DateTime?          @db.DateTime(0)
+  dead_lettered_at  DateTime?          @db.DateTime(0)
+  last_error_code   String?            @db.VarChar(80)
+  correlation_id    String?            @db.VarChar(100)
+  runs              automation_runs[]
+
+  @@index([status, next_attempt_at, id], map: "idx_automation_events_delivery")
+  @@index([entity_type, entity_id, received_at], map: "idx_automation_events_entity_received")
+}
+
+model automation_runs {
+  id                 BigInt             @id @default(autoincrement())
+  event_id           BigInt
+  rule_id            BigInt
+  rule_revision      Int
+  idempotency_key    String             @unique(map: "uniq_automation_runs_idempotency") @db.Char(64)
+  rule_snapshot      Json
+  status             String             @default("queued") @db.VarChar(24)
+  execution_attempts Int                @default(0)
+  max_attempts       Int                @default(5)
+  retry_cycle        Int                @default(0)
+  next_attempt_at    DateTime           @default(now()) @db.DateTime(0)
+  lease_token        String?            @db.Char(36)
+  lease_expires_at   DateTime?          @db.DateTime(0)
+  action_states      Json
+  matched            Boolean?
+  outcome_reason     String?            @db.VarChar(160)
+  started_at         DateTime?          @db.DateTime(0)
+  finished_at        DateTime?          @db.DateTime(0)
+  dead_lettered_at   DateTime?          @db.DateTime(0)
+  retry_of_id        BigInt?
+  last_error_code    String?            @db.VarChar(80)
+  last_error_message String?            @db.VarChar(500)
+  correlation_id     String?            @db.VarChar(100)
+  created_at         DateTime           @default(now()) @db.DateTime(0)
+  updated_at         DateTime           @default(now()) @updatedAt @db.DateTime(0)
+  event              automation_events  @relation(fields: [event_id], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  rule               automation_rules   @relation(fields: [rule_id], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  retry_of           automation_runs?   @relation("automation_run_retries", fields: [retry_of_id], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  retried_runs       automation_runs[]  @relation("automation_run_retries")
+
+  @@index([status, next_attempt_at, id], map: "idx_automation_runs_claim")
+  @@index([rule_id, created_at], map: "idx_automation_runs_rule_created")
+  @@index([event_id, rule_id], map: "idx_automation_runs_event_rule")
+  @@index([retry_of_id], map: "idx_automation_runs_retry_of")
+}
 
 model whatsapp_conversations {
   id         Int       @id @default(autoincrement())
@@ -1036,6 +1253,124 @@ model whatsapp_conversations {
   updated_at DateTime  @default(now()) @updatedAt @db.DateTime(0)
 
   @@index([expires_at], map: "idx_wa_conversation_expiry")
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// WHATSAPP CONTROL CENTER — proposed additive persistence (006, NOT applied)
+// The SQL lives in prisma/proposed-migrations/006_whatsapp_control_center.sql.
+// Routes degrade with SCHEMA_NOT_READY when these tables are absent.
+// ════════════════════════════════════════════════════════════════════════════
+
+model whatsapp_quick_replies {
+  id         Int      @id @default(autoincrement())
+  title      String   @db.VarChar(120)
+  category   String   @default("general") @db.VarChar(40)
+  body       String   @db.Text
+  sort_order Int      @default(0)
+  is_active  Boolean  @default(true)
+  created_by BigInt?
+  created_at DateTime @default(now()) @db.DateTime(0)
+  updated_at DateTime @default(now()) @updatedAt @db.DateTime(0)
+
+  @@index([is_active, sort_order], map: "idx_whatsapp_quick_replies_active_sort")
+  @@index([category], map: "idx_whatsapp_quick_replies_category")
+}
+
+model whatsapp_internal_notes {
+  id          Int      @id @default(autoincrement())
+  thread_id   Int
+  author_id   BigInt?
+  author_name String?  @db.VarChar(100)
+  body        String   @db.Text
+  created_at  DateTime @default(now()) @db.DateTime(0)
+  threads     whatsapp_threads @relation(fields: [thread_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_whatsapp_internal_notes_thread")
+
+  @@index([thread_id, created_at], map: "idx_whatsapp_internal_notes_thread_created")
+}
+
+model whatsapp_automation_settings {
+  id                                Int      @id @default(autoincrement())
+  welcome_enabled                   Boolean  @default(false)
+  welcome_message                   String?  @db.Text
+  out_of_hours_enabled              Boolean  @default(false)
+  out_of_hours_message              String?  @db.Text
+  business_hours                    Json?
+  timezone                          String   @default("Africa/Cairo") @db.VarChar(64)
+  order_status_notifications_enabled Boolean @default(true)
+  created_at                        DateTime @default(now()) @db.DateTime(0)
+  updated_at                        DateTime @default(now()) @updatedAt @db.DateTime(0)
+}
+
+model whatsapp_keyword_triggers {
+  id                Int      @id @default(autoincrement())
+  keyword           String   @db.VarChar(100)
+  match_type        String   @default("contains") @db.VarChar(20)
+  reply_type        String   @default("text") @db.VarChar(20)
+  reply_text        String?  @db.Text
+  template_name     String?  @db.VarChar(512)
+  template_language String?  @db.VarChar(16)
+  is_active         Boolean  @default(true)
+  priority          Int      @default(0)
+  created_at        DateTime @default(now()) @db.DateTime(0)
+  updated_at        DateTime @default(now()) @updatedAt @db.DateTime(0)
+
+  @@index([is_active, priority], map: "idx_whatsapp_keyword_triggers_active_priority")
+}
+
+model whatsapp_templates {
+  id            Int      @id @default(autoincrement())
+  name          String   @db.VarChar(512)
+  language      String   @db.VarChar(16)
+  status        String   @default("Pending") @db.VarChar(20)
+  category      String?  @db.VarChar(40)
+  components    Json?
+  source        String   @default("local") @db.VarChar(20)
+  last_synced_at DateTime? @db.DateTime(0)
+  created_at    DateTime @default(now()) @db.DateTime(0)
+  updated_at    DateTime @default(now()) @updatedAt @db.DateTime(0)
+  mappings      whatsapp_status_template_map[]
+
+  @@unique([name, language], map: "uniq_whatsapp_templates_name_language")
+  @@index([status], map: "idx_whatsapp_templates_status")
+}
+
+model whatsapp_status_template_map {
+  id          Int      @id @default(autoincrement())
+  status_key  String   @unique(map: "uniq_whatsapp_status_template_map_key") @db.VarChar(40)
+  template_id Int?
+  created_at  DateTime @default(now()) @db.DateTime(0)
+  updated_at  DateTime @default(now()) @updatedAt @db.DateTime(0)
+  templates   whatsapp_templates? @relation(fields: [template_id], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "fk_whatsapp_status_template_map_template")
+
+  @@index([template_id], map: "idx_whatsapp_status_template_map_template")
+}
+
+model whatsapp_attachment_queue {
+  id          Int      @id @default(autoincrement())
+  thread_id   Int?
+  customer_id Int?
+  phone       String?  @db.VarChar(20)
+  mime_type   String   @db.VarChar(100)
+  extension   String   @db.VarChar(10)
+  size_bytes  Int
+  caption     String?  @db.Text
+  status      String   @default("prechecked") @db.VarChar(20)
+  created_by  BigInt?
+  created_at  DateTime @default(now()) @db.DateTime(0)
+  updated_at  DateTime @default(now()) @updatedAt @db.DateTime(0)
+  threads     whatsapp_threads? @relation(fields: [thread_id], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "fk_whatsapp_attachment_queue_thread")
+
+  @@index([thread_id, created_at], map: "idx_whatsapp_attachment_queue_thread_created")
+}
+
+model whatsapp_worker_heartbeats {
+  worker_name       String   @id @db.VarChar(64)
+  last_seen_at      DateTime @db.DateTime(0)
+  last_inbox_count  Int      @default(0)
+  last_outbox_count Int      @default(0)
+  failed_cycles     Int      @default(0)
+  live_send_enabled Boolean  @default(false)
+  updated_at        DateTime @default(now()) @updatedAt @db.DateTime(0)
 }
 
 model admin_notifications {

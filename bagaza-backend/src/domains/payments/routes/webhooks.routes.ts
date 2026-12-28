@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { env } from '../../../core/config/env.js';
+import { writeAudit } from '../../../core/audit/index.js';
 import { badRequest } from '../../../core/http/route-utils.js';
 import { z } from 'zod';
 import {
@@ -71,7 +72,13 @@ export async function registerWebhookRoutes(app: FastifyInstance) {
     }
 
     if (payload.status === 'failed') {
-      const intent = await markIntentFailed(payload.reference, payload.reason ?? null);
+      const intent = await markIntentFailed(payload.reference, payload.reason ?? null, provider);
+      await writeAudit(request, {
+        action: 'payment_webhook.failed',
+        entityType: 'payment_intent',
+        entityId: intent.id,
+        details: { provider, reference: intent.reference, reason: payload.reason ?? null },
+      });
       return reply.status(200).send({ success: true, data: { status: 'failed', reference: intent.reference } });
     }
 
@@ -82,6 +89,14 @@ export async function registerWebhookRoutes(app: FastifyInstance) {
     const result = await markIntentPaid(payload.reference, {
       paidAt: payload.paid_at ?? null,
       payload: json as never,
+      expectedProvider: provider,
+      expectedAmount: payload.amount,
+    });
+    await writeAudit(request, {
+      action: result.replayed ? 'payment_webhook.paid_replayed' : 'payment_webhook.paid',
+      entityType: 'payment_intent',
+      entityId: result.intent.id,
+      details: { provider, reference: result.intent.reference, order_id: result.intent.order_id, amount: String(result.intent.amount) },
     });
 
     return reply.status(200).send({

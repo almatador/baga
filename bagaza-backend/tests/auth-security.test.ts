@@ -6,6 +6,7 @@ const authMocks = vi.hoisted(() => ({
   refreshSession: vi.fn(),
   verifyAccessToken: vi.fn(),
   getMe: vi.fn(),
+  changePassword: vi.fn(),
 }));
 
 const dbMocks = vi.hoisted(() => ({
@@ -172,6 +173,44 @@ describe('auth and authorization enforcement', () => {
     expect(response.statusCode).toBe(200);
     expect(authMocks.logout).toHaveBeenCalledWith(
       expect.objectContaining({ userId: 1n, sessionId: 2n }),
+    );
+    await app.close();
+  });
+
+  it('changes the authenticated user password and rejects short new passwords', async () => {
+    authMocks.verifyAccessToken.mockResolvedValue({
+      userId: 1n,
+      sessionId: 2n,
+      roles: ['admin'],
+      permissions: [],
+    });
+    authMocks.changePassword.mockResolvedValue({ changed: true });
+    const { buildApp } = await import('../src/app.js');
+    const app = await buildApp();
+
+    const unchanged = await app.inject({
+      method: 'POST',
+      url: '/auth/change-password',
+      headers: { authorization: 'Bearer valid-token' },
+      payload: { currentPassword: 'old-password-value', newPassword: 'short' },
+    });
+    expect(unchanged.statusCode).toBe(400);
+    expect(authMocks.changePassword).not.toHaveBeenCalled();
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/auth/change-password',
+      headers: { authorization: 'Bearer valid-token' },
+      payload: { currentPassword: 'old-password-value', newPassword: 'new-password-value' },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ success: true, data: { changed: true } });
+    expect(response.body).not.toContain('old-password-value');
+    expect(response.body).not.toContain('new-password-value');
+    expect(authMocks.changePassword).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: 1n, sessionId: 2n }),
+      { currentPassword: 'old-password-value', newPassword: 'new-password-value' },
     );
     await app.close();
   });

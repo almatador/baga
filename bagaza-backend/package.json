@@ -15,10 +15,12 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "prisma:generate": "prisma generate",
-    "prisma:migrate": "prisma migrate dev",
-    "prisma:deploy": "prisma migrate deploy",
-    "prisma:studio": "prisma studio",
-    "db:seed": "tsx prisma/seed.ts",
+    "prisma:migrate": "node scripts/migration-workflow-disabled.mjs",
+    "prisma:deploy": "node scripts/migration-workflow-disabled.mjs",
+    "prisma:staging:status": "node scripts/prisma-staging-runner.mjs status",
+    "staging:preflight": "node scripts/prisma-staging-runner.mjs preflight",
+    "prisma:studio": "node scripts/migration-workflow-disabled.mjs",
+    "db:seed": "node scripts/migration-workflow-disabled.mjs",
     "smoke:auth": "tsx scripts/smoke-auth.ts",
     "smoke:commerce": "tsx scripts/smoke-commerce.ts",
     "smoke:admin": "tsx scripts/smoke-admin.ts",
@@ -72,5 +74,10 @@
     "tsx": "^4.23.15",
     "uuid": "^14.0.1",
     "zod": "^4.4.3"
-  }
+  },
+  "directories": {
+    "doc": "docs",
+    "test": "tests"
+  },
+  "types": "./dist/server.d.ts"
 }

@@ -104,11 +104,35 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
       prisma.product_variants.count({ where }),
     ]);
 
-    const rows = items
-      .map((variant) => ({ ...variant, available_qty: variant.stock_qty - variant.reserved_qty }))
-      .filter((variant) => (query.low_stock ? variant.available_qty <= 3 : true));
+    if (!query.low_stock) {
+      const rows = items.map((variant) => ({
+        ...variant,
+        available_qty: variant.stock_qty - variant.reserved_qty,
+      }));
+      return sendOk(reply, { items: rows, total, page: query.page, limit: query.limit });
+    }
 
-    return sendOk(reply, { items: rows, total, page: query.page, limit: query.limit });
+    // `stock_qty - reserved_qty` is computed; filter before paginating so the
+    // total matches what the user sees (the old code filtered after LIMIT).
+    const candidates = await prisma.product_variants.findMany({
+      where,
+      include: { products: { select: { id: true, name: true, code: true } } },
+      orderBy: { id: query.sortDir },
+      take: 5_000,
+    });
+    const lowRows = candidates
+      .map((variant) => ({
+        ...variant,
+        available_qty: variant.stock_qty - variant.reserved_qty,
+      }))
+      .filter((variant) => variant.available_qty <= 3);
+
+    return sendOk(reply, {
+      items: lowRows.slice((query.page - 1) * query.limit, query.page * query.limit),
+      total: lowRows.length,
+      page: query.page,
+      limit: query.limit,
+    });
   });
 
   app.get('/variants/:variantId/movements', async (request, reply) => {

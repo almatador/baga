@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import { writeAudit } from '../../../core/audit/index.js';
 import { prisma } from '../../../core/database/index.js';
 import { badRequest, idParamSchema, notFound, pageArgs, paginationSchema, sendOk } from '../../../core/http/route-utils.js';
 
@@ -37,6 +38,12 @@ export async function registerInvoicesRoutes(app: FastifyInstance) {
         },
       });
     });
+    await writeAudit(request, {
+      action: 'invoice.create',
+      entityType: 'invoice',
+      entityId: invoice.id,
+      details: { order_id: body.order_id, invoice_number: body.invoice_number, status: invoice.status },
+    });
     return sendOk(reply, invoice, 201);
   });
 
@@ -51,6 +58,12 @@ export async function registerInvoicesRoutes(app: FastifyInstance) {
     const { id } = idParamSchema.parse(request.params);
     const body = z.object({ status: z.string().trim().max(50) }).parse(request.body);
     const invoice = await prisma.invoices.update({ where: { id }, data: body });
+    await writeAudit(request, {
+      action: 'invoice.update',
+      entityType: 'invoice',
+      entityId: invoice.id,
+      details: { status: invoice.status },
+    });
     return sendOk(reply, invoice);
   });
 }

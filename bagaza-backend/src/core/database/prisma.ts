@@ -1,14 +1,21 @@
 import type { Prisma } from '@prisma/client';
 import { PrismaClient } from '@prisma/client';
+import { prismaDatasourceUrl } from './connection-url.js';
 
 declare global {
   var prisma: PrismaClient | undefined;
 }
 
+const datasourceUrl = prismaDatasourceUrl(
+  process.env.DATABASE_URL,
+  process.env.PRISMA_CONNECTION_LIMIT,
+);
+
 export const prisma =
   global.prisma ??
   new PrismaClient({
     log: ['error', 'warn'],
+    ...(datasourceUrl ? { datasourceUrl } : {}),
   });
 
 if (process.env.NODE_ENV !== 'production') {

@@ -1,5 +1,5 @@
 /**
- * End-to-end vertical slice against the REAL database.
+ * End-to-end vertical slice against an explicitly identified STAGING database.
  *
  * Proves the whole money path works: product → variant → order → supplier-free
  * approval → stock reservation → dispatch → delivery with COD collection →
@@ -8,23 +8,66 @@
  * Every record it creates is tagged and removed in `finally`, so the database is
  * left exactly as it was found.
  *
- * Usage: npx tsx scripts/smoke-commerce.ts <admin-password>
+ * Usage: npx tsx scripts/smoke-commerce.ts (password is entered with hidden echo)
  */
+import { randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import bcrypt from 'bcrypt';
-import { buildApp } from '../src/app.js';
-import { prisma } from '../src/core/database/index.js';
-import { drainQueue } from '../src/domains/marketing/services/distribution.service.js';
+import { readSecret } from './secure-prompt.js';
+import { verifyStagingIdentity } from './staging-safety.js';
 
-const app = await buildApp();
-
-const password = process.argv[2];
-if (!password) {
-  console.error('Usage: npx tsx scripts/smoke-commerce.ts <admin-password>');
+if (process.argv.length > 2) {
+  console.error('Refusing to run: pass no command-line arguments; secrets must not be command-line arguments.');
   process.exit(1);
 }
 
-const AGENT_USERNAME = 'smoke_agent';
-const CUSTOMER_PHONE = '+201099998888';
+try {
+  if (
+    process.env.BAGAZA_ENVIRONMENT !== 'STAGING'
+    || process.env.STAGING_CREDENTIALS_STAGING_ONLY !== 'true'
+    || process.env.DOTENV_CONFIG_PATH
+    || /dotenv/i.test(process.env.NODE_OPTIONS ?? '')
+    || /(?:^|\s)(?:-r|--require|--import)(?:=|\s)/i.test(process.env.NODE_OPTIONS ?? '')
+  ) throw new Error('Explicit staging identity and a clean, non-preloaded environment are required.');
+  verifyStagingIdentity({
+    stagingUrl: process.env.STAGING_DATABASE_URL,
+    expectedHost: process.env.STAGING_EXPECTED_HOST,
+    expectedPort: process.env.STAGING_EXPECTED_PORT,
+    expectedSchema: process.env.STAGING_EXPECTED_SCHEMA,
+    expectedDbUser: process.env.STAGING_EXPECTED_DB_USER,
+    expectedEnvironment: process.env.STAGING_EXPECTED_ENVIRONMENT,
+    configuredUrl: process.env.DATABASE_URL,
+    productionHosts: (process.env.PRODUCTION_DATABASE_HOSTS ?? '').split(','),
+  });
+} catch {
+  console.error('Refusing to run: staging identity is missing, invalid, mismatched, or matches the production-host denylist.');
+  process.exit(2);
+}
+
+const password = process.env.STAGING_ADMIN_PASSWORD || await readSecret('Staging admin password (input hidden): ');
+if (!password) {
+  console.error('Refusing to run: provide a non-empty staging admin password securely.');
+  process.exit(2);
+}
+
+process.env.DOTENV_CONFIG_PATH = path.join(tmpdir(), `bagaza-empty-env-${randomUUID()}`);
+
+// Delay database client and application initialization until every safety check and secret prompt passed.
+const [{ buildApp }, { prisma }, { drainQueue }] = await Promise.all([
+  import('../src/app.js'),
+  import('../src/core/database/index.js'),
+  import('../src/domains/marketing/services/distribution.service.js'),
+]);
+
+const RUN_ID = `smoke-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+const PRODUCT_PREFIX = `[SMOKE ${RUN_ID}]`;
+const WA_PREFIX = `sim-${RUN_ID}-`;
+const app = await buildApp();
+
+const AGENT_USERNAME = `sm_${RUN_ID.replace(/[^a-z0-9]/gi, '').slice(-20)}`;
+const CUSTOMER_PHONE = `+2010${String(Date.now()).slice(-8)}`;
+const CUSTOMER_DIGITS = CUSTOMER_PHONE.replace(/\D/g, '');
 const results: Array<[string, boolean, string]> = [];
 
 function check(label: string, ok: boolean, detail = '') {
@@ -80,11 +123,11 @@ async function cleanupOnce() {
   }
 
   await prisma.whatsapp_conversations.deleteMany({ where: { phone: CUSTOMER_PHONE } });
-  await prisma.whatsapp_events.deleteMany({ where: { wa_message_id: { startsWith: 'sim-' } } });
+  await prisma.whatsapp_events.deleteMany({ where: { wa_message_id: { startsWith: WA_PREFIX } } });
   await prisma.whatsapp_messages.deleteMany({ where: { phone: CUSTOMER_PHONE } });
 
   const smokeTargets = await prisma.platform_targets.findMany({
-    where: { external_id: { startsWith: 'smoke-' } },
+    where: { external_id: { startsWith: `${RUN_ID}-` } },
   });
   for (const target of smokeTargets) {
     const jobs = await prisma.distribution_jobs.findMany({ where: { target_id: target.id } });
@@ -118,7 +161,7 @@ async function cleanupOnce() {
     });
     await prisma.customers.delete({ where: { id: customer.id } });
   }
-  const products = await prisma.products.findMany({ where: { name: { startsWith: '[SMOKE]' } } });
+  const products = await prisma.products.findMany({ where: { name: { startsWith: PRODUCT_PREFIX } } });
   for (const product of products) {
     const variants = await prisma.product_variants.findMany({ where: { product_id: product.id } });
     await prisma.stock_movements.deleteMany({
@@ -139,12 +182,9 @@ async function cleanup() {
     try {
       await cleanupOnce();
       return;
-    } catch (error) {
+    } catch {
       if (attempt === 3) {
-        console.warn(
-          `Cleanup skipped after ${attempt} attempts:`,
-          error instanceof Error ? error.message : error,
-        );
+        console.warn(`Cleanup skipped after ${attempt} attempts; details suppressed.`);
         return;
       }
       await new Promise((resolve) => setTimeout(resolve, 1500 * attempt));
@@ -182,7 +222,7 @@ try {
     url: '/products',
     headers: admin,
     payload: {
-      name: '[SMOKE] حقيبة اختبار',
+      name: `${PRODUCT_PREFIX} حقيبة اختبار`,
       buy_price: 100,
       sell_price: 250,
       size: '30cm',
@@ -220,15 +260,15 @@ try {
   );
 
   // ── 2. conversational intake (DM asks for the address first) ───────────────
-  const simId = `sim-${Date.now()}`;
+  const simId = `${WA_PREFIX}${Date.now()}`;
   const simulateResponse = await app.inject({
     method: 'POST',
     url: '/whatsapp/simulate',
     headers: admin,
     payload: {
       text: `عايزة ${publishBody.data?.code} أسود مقاس 30cm`,
-      chat_jid: '201099998888@s.whatsapp.net',
-      sender_jid: '201099998888@s.whatsapp.net',
+      chat_jid: `${CUSTOMER_DIGITS}@s.whatsapp.net`,
+      sender_jid: `${CUSTOMER_DIGITS}@s.whatsapp.net`,
       wa_message_id: simId,
     },
   });
@@ -250,8 +290,8 @@ try {
     headers: admin,
     payload: {
       text: `عايزة ${publishBody.data?.code} أسود مقاس 30cm`,
-      chat_jid: '201099998888@s.whatsapp.net',
-      sender_jid: '201099998888@s.whatsapp.net',
+      chat_jid: `${CUSTOMER_DIGITS}@s.whatsapp.net`,
+      sender_jid: `${CUSTOMER_DIGITS}@s.whatsapp.net`,
       wa_message_id: simId,
     },
   });
@@ -268,8 +308,8 @@ try {
     headers: admin,
     payload: {
       text: 'القاهرة - مدينة نصر - شارع عباس العقاد - عمارة 12 - الدور 3',
-      chat_jid: '201099998888@s.whatsapp.net',
-      sender_jid: '201099998888@s.whatsapp.net',
+      chat_jid: `${CUSTOMER_DIGITS}@s.whatsapp.net`,
+      sender_jid: `${CUSTOMER_DIGITS}@s.whatsapp.net`,
       wa_message_id: `${simId}-address`,
     },
   });
@@ -292,7 +332,7 @@ try {
     payload: {
       text: `عايزة ${publishBody.data?.code} أسود مقاس 30cm`,
       chat_jid: '120363000000000000@g.us',
-      sender_jid: '201099998888@s.whatsapp.net',
+      sender_jid: `${CUSTOMER_DIGITS}@s.whatsapp.net`,
       is_group: true,
       wa_message_id: `${simId}-group`,
     },
@@ -332,7 +372,7 @@ try {
     headers: admin,
     payload: {
       text: `محتاجة ${publishBody.data?.code} اللون أسود مقاس 30cm عدد 1`,
-      phone: '01099998888',
+      phone: CUSTOMER_PHONE,
       source: 'dm',
     },
   });
@@ -351,7 +391,7 @@ try {
     method: 'POST',
     url: '/orders/intake',
     headers: admin,
-    payload: { text: 'عندكم شنطة سوداء؟', phone: '01099998888' },
+    payload: { text: 'عندكم شنطة سوداء؟', phone: CUSTOMER_PHONE },
   });
   check(
     'POST /orders/intake → 422 when no product code is present',
@@ -364,14 +404,14 @@ try {
     url: '/orders',
     headers: admin,
     payload: {
-      customer: { phone: '01099998888', name: '[SMOKE] عميل' },
+      customer: { phone: CUSTOMER_PHONE, name: `${PRODUCT_PREFIX} عميل` },
       items: [{ variant_id: variant!.id, quantity: 2 }],
     },
   });
   const order = (orderResponse.json() as { data?: { id: number; status: string; total_price: string } })
     .data;
   if (!order) {
-    console.log('POST /orders failed:', orderResponse.statusCode, orderResponse.body);
+    console.log('POST /orders failed:', orderResponse.statusCode, 'response details suppressed');
   }
   check(
     'POST /orders → awaiting_admin with correct total',
@@ -384,7 +424,7 @@ try {
   // A retried request with the same Idempotency-Key must not create a second order.
   const idemKey = `smoke-idem-${Date.now()}`;
   const idemPayload = {
-    customer: { phone: '01099998888', name: '[SMOKE] عميل' },
+    customer: { phone: CUSTOMER_PHONE, name: `${PRODUCT_PREFIX} عميل` },
     items: [{ variant_id: variant!.id, quantity: 1 }],
   };
   const firstIdem = await app.inject({
@@ -418,7 +458,7 @@ try {
   check('POST /orders/:id/approve → confirmed', approveResponse.statusCode === 200);
 
   if (approveResponse.statusCode !== 200) {
-    console.log(approveResponse.body);
+    console.log('Order approval response details suppressed.');
   }
 
   const reservedVariant = await prisma.product_variants.findUniqueOrThrow({
@@ -780,8 +820,8 @@ try {
   const target = await prisma.platform_targets.create({
     data: {
       platform: 'wa_group',
-      external_id: `smoke-${Date.now()}@g.us`,
-      name: '[SMOKE] group',
+      external_id: `${RUN_ID}-${Date.now()}@g.us`,
+      name: `${PRODUCT_PREFIX} group`,
       active: true,
       daily_cap: 1,
     },
@@ -849,12 +889,12 @@ try {
       Boolean(cappedBody.data?.skipped?.[0]?.nextRunAt),
     `${cappedBody.data?.queued} / ${cappedBody.data?.skipped?.[0]?.reason ?? '?'}`,
   );
-} catch (error) {
-  // A crashed scenario must still print the checks that already ran, plus the reason.
+} catch {
+  // A crashed scenario still prints completed check outcomes without error payloads.
   check(
     'scenario ran to completion without throwing',
     false,
-    error instanceof Error ? error.message.replace(/\s+/g, ' ').slice(0, 160) : String(error),
+    'Details suppressed.',
   );
 } finally {
   await cleanup();

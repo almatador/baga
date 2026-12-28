@@ -8,6 +8,7 @@ declare module 'fastify' {
     auth?: {
       userId: bigint;
       sessionId: bigint;
+      tenantId?: bigint;
       roles: string[];
       permissions: string[];
     };

@@ -20,12 +20,16 @@ import {
   saveConversation,
   type ConversationDraft,
 } from './conversation.service.js';
+import {
+  queueAutomationTemplate,
+  resolveAutomationDecision,
+} from './control-center.service.js';
 
 /**
  * Transport-agnostic WhatsApp inbound handler.
  *
- * The Baileys worker (or any other transport) only has to translate a raw socket
- * event into `InboundMessage` and provide a `reply` function. Everything else —
+ * A provider adapter only has to translate a verified webhook event into
+ * `InboundMessage` and provide a `reply` function. Everything else —
  * idempotency, phone normalisation, multi-turn clarification, address capture,
  * order intake, confirmation text, audit rows — lives here and is fully
  * testable without WhatsApp.
@@ -53,10 +57,15 @@ export type InboundResult =
   | { status: 'created'; orderId: number; orderNumber: string | null; reply: string | null }
   | { status: 'failed'; error: string };
 
+export function shouldRecordOutboundDelivery(simulation: boolean): boolean {
+  return !simulation;
+}
+
 export async function handleInbound(
   message: InboundMessage,
   reply: ReplySender,
   actor: Actor = { type: 'system', id: null },
+  options: { simulation?: boolean } = {},
 ): Promise<InboundResult> {
   const created = await insertEvent(message);
   if (!created) return { status: 'duplicate' };
@@ -86,7 +95,7 @@ export async function handleInbound(
       await clearConversation(phone);
       const body = 'تمام، لغيت الطلب الحالي 👍\nلما تحب تطلب ابعت كود المنتج + اللون + المقاس.';
       await reply(message.chatJid, body);
-      await logOutbound(phone, body);
+      if (!options.simulation) await logOutbound(phone, body);
       return await finish(message.waMessageId, { status: 'cancelled', reply: body });
     }
 
@@ -112,6 +121,7 @@ export async function handleInbound(
           reply,
           waMessageId: message.waMessageId,
           catalog,
+          simulation: options.simulation,
         });
       }
 
@@ -120,7 +130,7 @@ export async function handleInbound(
         await saveConversation(phone, message.chatJid, 'awaiting_address', conversation.draft);
         const body = addressPrompt();
         await reply(message.chatJid, body);
-        await logOutbound(phone, body);
+        if (!options.simulation) await logOutbound(phone, body);
         return await finish(message.waMessageId, { status: 'awaiting_address', reply: body });
       }
 
@@ -137,7 +147,7 @@ export async function handleInbound(
         channel: source,
       });
       await reply(message.chatJid, body);
-      await logOutbound(phone, body);
+      if (!options.simulation) await logOutbound(phone, body);
       return await finish(message.waMessageId, {
         status: 'created',
         orderId: order.id,
@@ -165,6 +175,7 @@ export async function handleInbound(
           chatJid: message.chatJid,
           pushName: message.pushName,
           reply,
+          simulation: options.simulation,
         });
         return await finish(message.waMessageId, handled);
       }
@@ -182,14 +193,14 @@ export async function handleInbound(
       reply,
       waMessageId: message.waMessageId,
       catalog,
+      simulation: options.simulation,
     });
-  } catch (error) {
-    const messageText = error instanceof Error ? error.message : String(error);
+  } catch {
     await prisma.whatsapp_events.update({
       where: { wa_message_id: message.waMessageId },
-      data: { error: messageText.slice(0, 1000) },
+      data: { error: 'inbound_processing_failed' },
     });
-    return { status: 'failed', error: messageText };
+    return { status: 'failed', error: 'Inbound message processing failed.' };
   }
 }
 
@@ -276,11 +287,39 @@ async function respondToIntent(input: {
   chatJid: string;
   pushName?: string;
   reply: ReplySender;
+  simulation?: boolean;
 }): Promise<InboundResult> {
   const intent = detectIntent(input.text);
 
   if (await isBotRateLimited(input.phone)) {
     return { status: 'ignored', reason: 'bot rate limit' };
+  }
+
+  // Control Center automation (006) is optional: missing tables return null
+  // and the legacy intent bot below stays unchanged.
+  const automation = await resolveAutomationDecision({
+    text: input.text,
+    isGreeting: intent === 'greeting',
+  });
+  if (automation) {
+    if (automation.type === 'template') {
+      if (!input.simulation) {
+        await queueAutomationTemplate({
+          phone: input.phone,
+          chatJid: input.chatJid,
+          name: automation.name,
+          language: automation.language,
+        });
+      }
+      return {
+        status: 'ignored',
+        reason: 'automation:keyword_template',
+        reply: `قالب WhatsApp: ${automation.name}`,
+      };
+    }
+    await input.reply(input.chatJid, automation.text);
+    if (!input.simulation) await logOutbound(input.phone, automation.text);
+    return { status: 'ignored', reason: `automation:${automation.source}`, reply: automation.text };
   }
 
   let body: string;
@@ -363,7 +402,7 @@ async function respondToIntent(input: {
   }
 
   await input.reply(input.chatJid, body);
-  await logOutbound(input.phone, body);
+  if (!input.simulation) await logOutbound(input.phone, body);
   return { status: 'ignored', reason: `intent:${intent}`, reply: body };
 }
 
@@ -505,6 +544,7 @@ async function completeOrClarify(input: {
   reply: ReplySender;
   waMessageId: string;
   catalog: CatalogProduct[];
+  simulation?: boolean;
 }): Promise<InboundResult> {
   const { parsed, phone, chatJid } = input;
 
@@ -526,7 +566,7 @@ async function completeOrClarify(input: {
     const questions = buildClarificationQuestions(parsed, input.catalog);
     const body = questions.join('\n');
     await input.reply(chatJid, body);
-    await logOutbound(phone, body);
+    if (!input.simulation) await logOutbound(phone, body);
     return await finish(input.waMessageId, {
       status: 'needs_info',
       questions,
@@ -543,7 +583,7 @@ async function completeOrClarify(input: {
     await saveConversation(phone, chatJid, 'awaiting_address', draft);
     const body = addressPrompt();
     await input.reply(chatJid, body);
-    await logOutbound(phone, body);
+    if (!input.simulation) await logOutbound(phone, body);
     return await finish(input.waMessageId, { status: 'awaiting_address', reply: body });
   }
 
@@ -561,7 +601,7 @@ async function completeOrClarify(input: {
     channel: input.source,
   });
   await input.reply(chatJid, body);
-  await logOutbound(phone, body);
+  if (!input.simulation) await logOutbound(phone, body);
 
   return await finish(input.waMessageId, {
     status: 'created',
