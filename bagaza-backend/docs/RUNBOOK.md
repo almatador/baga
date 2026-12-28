@@ -12,7 +12,7 @@ backend. Arabic summary at the end. Commands are PowerShell-friendly.
 | Node.js | 20 LTS or newer | `node -v` |
 | npm | 10+ | ships with Node |
 | MySQL | 8.0+ | managed Clever Cloud instance is what we use today |
-| WhatsApp bot number | — | a dedicated SIM/phone for Baileys |
+| WhatsApp number | — | Dedicated Meta WhatsApp Business Platform number; official inbound receiving is verified on local development, live sending remains disabled |
 
 No Docker is required for the current database (it is remote). Tests run entirely
 in-process with mocked Prisma; the smoke scripts hit the real database.
@@ -52,10 +52,12 @@ node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"
 Migrations are forward-only and already applied to the current database. To
 apply them to a fresh database:
 
-```powershell
-npx prisma migrate deploy
-npx prisma generate
-```
+Migration commands are disabled in the approved workflow. Do not run direct
+Prisma migration or database mutation commands until the Staging gate and a
+separately approved procedure are available. See `docs/database.md` for the
+required explicit identity and why alternate Prisma configs are unsupported.
+For non-connecting schema validation/generation, provide a synthetic local
+`DATABASE_URL`; never source it implicitly from `.env` for migration work.
 
 Two migrations exist:
 
@@ -70,6 +72,11 @@ written backup and explicit approval.
 
 ### 3.2 Seed
 
+`npm run db:seed` is disabled. Direct seed execution fails closed until a
+protected Staging-only seed runner exists. The seed never generates or prints
+an initial password; a future approved runner must inject one through a
+protected environment.
+
 ```powershell
 npm run db:seed
 ```
@@ -80,23 +87,20 @@ Creates:
 - roles `admin` and `delivery_agent`
 - the first `admin` user, **only if it does not exist**
 
-If `SEED_ADMIN_PASSWORD` is unset the seed prints a generated password **once**.
-Copy it, log in, then change it:
-
-```powershell
-# PATCH /users/1  { "password": "<new long password>" }
-```
-
 Re-running the seed never overwrites an existing admin password.
 
-### 3.3 Inspect without `prisma db pull`
+### 3.3 Read-only Staging preflight
 
-`prisma db pull` hangs against this instance. Use:
+After an isolated Staging target and credentials are provisioned, use:
 
 ```powershell
-node scripts/db-inspect.mjs
-node scripts/snapshot-data.mjs   # JSON snapshot into backups/
+npm run staging:preflight
+npm run prisma:staging:status
 ```
+
+These commands were not run in this task. `db-inspect.mjs` and
+`snapshot-data.mjs` are disabled; the latter exported customer/order PII and is
+not a backup.
 
 ---
 
@@ -135,16 +139,18 @@ The admin SPA is served by the same process:
 ## 5. Tests
 
 ```powershell
-npx vitest run          # 147 unit/route tests, no database required
+npx vitest run          # offline unit/route tests
 npm run build           # type-check must stay clean
 ```
 
-End-to-end against the real database (creates and removes its own records):
+Credentialed smoke tests may connect only to explicitly verified Staging. They
+reject password command-line arguments and require a hidden prompt or protected
+`STAGING_ADMIN_PASSWORD`.
 
 ```powershell
-npx tsx scripts/smoke-auth.ts
-npx tsx scripts/smoke-commerce.ts <admin-password>
-npx tsx scripts/smoke-admin.ts <admin-password>
+npm run smoke:auth
+npm run smoke:commerce
+npm run smoke:admin
 ```
 
 `smoke-commerce.ts` proves, in order:
@@ -162,7 +168,9 @@ metrics → group broadcast → worker drains queue → daily cap skips a second
 `smoke-admin.ts` proves `/admin/` and its assets are served, login works, and
 `/metrics` responds.
 
-It cleans up everything it created, in `finally`, even when a check fails.
+It removes its tagged synthetic rows in `finally`. This harness is destructive
+within that disposable Staging schema and must not be run without explicit
+Staging owner approval.
 
 **Rule:** run the smoke script after any change to orders, stock, ledger,
 deliveries, settlements, intake or distribution.
@@ -171,15 +179,14 @@ deliveries, settlements, intake or distribution.
 
 ## 6. WhatsApp worker
 
-### 6.1 Without WhatsApp (safe default)
+### 6.1 Offline tests and simulation
 
-```powershell
-$env:WHATSAPP_TRANSPORT="mock"
-npx tsx scripts/whatsapp-worker.ts
-```
-
-This marks the session `connected` and starts the distribution loop. Messages can
-be fed through the API instead of a phone:
+Provider behavior is tested with fake fetch and mock providers through Vitest;
+these tests make no network calls. The worker exits disabled unless the official
+Meta provider is explicitly enabled, and its live-send flag defaults to false.
+The authenticated `/whatsapp/simulate` route is unavailable in Production and
+can create business records in Development/Staging; use an isolated disposable
+Staging target for end-to-end simulation:
 
 ```powershell
 curl.exe -X POST http://localhost:3000/whatsapp/simulate `
@@ -191,40 +198,19 @@ curl.exe -X POST http://localhost:3000/whatsapp/simulate `
 The response contains the handler result and the exact text the customer would
 receive. Replaying the same `wa_message_id` returns `{"status":"duplicate"}`.
 
-### 6.2 Real WhatsApp (Baileys)
+### 6.2 Official Meta integration
 
-1. Install the transport (not installed yet):
-
-   ```powershell
-   npm i @whiskeysockets/baileys
-   ```
-
-2. Set:
-
-   ```ini
-   WHATSAPP_TRANSPORT=baileys
-   WHATSAPP_SESSION_LABEL=main
-   WHATSAPP_SESSION_DIR=.wa-session-main
-   ```
-
-3. Start the worker:
-
-   ```powershell
-   npx tsx scripts/whatsapp-worker.ts
-   ```
-
-4. Scan the printed QR **once** with the dedicated bot phone.
-   Credentials are stored in `WHATSAPP_SESSION_DIR`; keep that folder private and
-   out of git.
-
-5. Verify: `GET /whatsapp/sessions` shows `status: "connected"` and the phone number.
-
-**Logged out?** (`401` / `logged out`) delete the session folder and restart to
-re-link. The worker updates `whatsapp_sessions.last_error` so the UI can show it.
-
-The worker also polls `distribution_jobs` every 5 seconds and sends queued
-broadcasts through the same socket. It never sends more than one job per target
-lease (see §8).
+The unofficial Baileys live path has been removed. The public signed webhook,
+durable inbox/outbox, retry/status processing, and Arabic admin inbox are
+implemented. On local development the WhatsApp schema was applied manually and
+real Meta inbound webhooks and the admin Inbox were verified on 2026-12-26; the
+schema file is still outside `prisma/migrations/`. Live sending remains
+disabled (`WHATSAPP_LIVE_SEND_ENABLED=false`). Before Staging/Production use,
+the owner must approve the migration path, retention periods, Meta credentials
+(rotated App Secret plus `WHATSAPP_META_ACCESS_TOKEN`), and isolated Staging
+validation. Follow `docs/WHATSAPP-SETUP-GUIDE.md` and
+`docs/WHATSAPP-OPERATIONS.md`. A successful HTTP request is only `accepted`;
+delivery is shown only after a provider status callback.
 
 ---
 
@@ -252,8 +238,8 @@ All routes except `/auth/*` and `/health` require
 | Return a delivered order | `POST /orders/:id/return {reason, restock, refund_source}` |
 | Return history | `GET /orders/:id/returns` |
 | Upload a product image | `POST /products/:id/images/upload` (multipart: `file`, optional `color`) |
-| Create a prepaid intent | `POST /payments/orders/:id/intents {provider, amount}` |
-| Confirm a prepaid intent | `POST /payments/intents/:reference/paid` |
+| Create a prepaid intent (legacy records only) | `POST /payments/orders/:id/intents {provider, amount}`; rejected for COD orders |
+| Confirm a historical prepaid intent | `POST /payments/intents/:reference/paid` |
 | Payment webhook | `POST /webhooks/payments/:provider` (HMAC `x-bagaza-signature`) |
 | Notifications | `GET /notifications`, `POST /notifications/:id/read` |
 | Export orders / ledger / returns | `GET /finance/export/{orders,ledger,returns}.csv` |
@@ -269,6 +255,13 @@ All routes except `/auth/*` and `/health` require
 | --- | --- |
 | `orders.status` | `draft → awaiting_supplier → awaiting_admin → confirmed → preparing → ready → out_for_delivery → delivered` (plus `cancelled`, `returned`) |
 | `orders.payment_status` | `unpaid`, `cod_pending`, `paid`, `refunded` (`prepaid` is a `payment_method`, not a status) |
+
+Release scope: WhatsApp is the only customer-facing sales channel; COD is the
+only method for new orders. For COD, the due amount is `orders.total_price`, the
+courier receipt is `deliveries.collected_amount`, and the outstanding amount is
+due minus collected. No commissions or online payment gateway setup is part of
+release acceptance. The detailed lifecycle and reconciliation smoke must run on
+isolated staging only.
 | `orders.supplier_status` | `not_required`, `pending`, `available`, `available_low_qty`, `unavailable`, `price_changed`, `timeout` |
 | `deliveries.status` | `assigned`, `picked_up`, `out_for_delivery`, `delivered`, `failed`, `rescheduled` |
 
@@ -298,21 +291,32 @@ released on **cancel**. Pricing is manual and fixed; money is always
 
 Adding a group: insert a `platform_targets` row with
 `platform = 'wa_group'`, `external_id = '<group-jid>@g.us'`, `active = 1`.
-For WhatsApp-Baileys the worker needs the same socket to be a member of that group.
+Group broadcast through the legacy worker is disabled. Meta now documents an
+official Groups API; confirm account eligibility, supported operations, and
+approval before designing a replacement for the legacy distribution path.
 
 ---
 
-## 9. Connection-limit note (Clever Cloud)
+## 9. Connection-limit note (Clever Cloud / shared MySQL)
 
-The managed MySQL plan allows very few simultaneous connections. Symptoms:
-intermittent `500`s, `Too many connections`, or timeouts under load.
+The managed MySQL plan allows very few simultaneous connections (observed:
+`max_user_connections = 5`). Symptoms: intermittent `500`s (for example
+`/dashboard/summary`), `max_user_connections` / `Too many connections`, or
+timeouts under load. `connection_limit` in Prisma is **per client process**:
+`connection_limit=5` in `DATABASE_URL` lets the API and the WhatsApp worker open
+up to ten sessions and collide with the shared account cap.
 
 - Use the shared Prisma singleton (`src/core/database/index.ts`). Never
   `new PrismaClient()` in request paths or scripts — the smoke scripts already do
   this on purpose.
-- Keep `connection_limit=5` (or lower) in `DATABASE_URL`.
-- Do not run the API, the WhatsApp worker and a smoke script at the same time
-  against the same small instance unless the limit allows it.
+- `src/core/database/connection-url.ts` caps each process pool. Default is `2`
+  per process; `ecosystem.config.cjs` sets `PRISMA_CONNECTION_LIMIT=3` for
+  `bagaza-api` and `1` for `bagaza-worker` (total `4`, leaving one connection of
+  the 5-connection budget for a preflight or read-only script).
+- Keep `DATABASE_URL`'s `connection_limit` at `2` (or lower) for Prisma
+  CLI/tools. The runtime cap still applies if a shared `.env` keeps `5`.
+- Do not run the API, the WhatsApp worker, and a smoke/preflight script at the
+  same time against the same small instance unless the limit allows it.
 - Interactive transactions use `TRANSACTION_OPTIONS` from
   `src/core/database/prisma.ts` (`maxWait: 10s`, `timeout: 20s`) instead of
   Prisma's 2s/5s defaults: one order creation is 10+ round-trips through the
@@ -321,18 +325,67 @@ intermittent `500`s, `Too many connections`, or timeouts under load.
   `P1001`/`P2010`, it is the link, not the business logic — retry after the
   database page in the console goes green.
 
+### 9.1 Verify the limit and current connections (read-only)
+
+Run these only against isolated development/Staging credentials; they do not
+modify data or print secrets:
+
+```sql
+SHOW VARIABLES LIKE 'max_user_connections';
+SHOW VARIABLES LIKE 'max_connections';
+SELECT COUNT(*) AS app_connections
+FROM information_schema.PROCESSLIST
+WHERE USER = 'YOUR_DB_USER';
+-- If the account can read mysql.user (admin/DBA only):
+SELECT user, host, max_user_connections
+FROM mysql.user
+WHERE user = 'YOUR_DB_USER';
+```
+
+### 9.2 Safely raising the limit on isolated development/Staging
+
+Prefer provider-side sizing (Clever Cloud console/plan) or a DBA-approved
+per-user change; never apply these to Production without owner approval and a
+verified backup. Raising `max_user_connections` needs MySQL admin privileges, so
+the application user cannot do it itself:
+
+```sql
+-- DBA/admin only; replace placeholders with the isolated dev/Staging identity.
+ALTER USER 'YOUR_DB_USER'@'YOUR_HOST' WITH MAX_USER_CONNECTIONS 10;
+```
+
+If the managed plan cannot raise the cap, rely on the bounded pools above
+(API `3` + worker `1`) and keep ad-hoc scripts stopped while the API and worker
+are running.
+
+### 9.3 Apply and verify with PM2 (development/Staging)
+
+Confirm `.env` still has `WHATSAPP_LIVE_SEND_ENABLED=false` (do not rewrite
+`.env` for the pool fix; `PRISMA_CONNECTION_LIMIT` is already provided by
+`ecosystem.config.cjs`). Then:
+
+```bash
+npm run build
+pm2 startOrReload ecosystem.config.cjs --update-env
+pm2 status
+pm2 logs bagaza-api --lines 50 --nostream   # expect no max_user_connections
+```
+
+Verify `GET /health` returns `200`, an authenticated `GET /dashboard/summary`
+returns `200`, and `GET /whatsapp/health` reports the expected flags and worker
+status. Watch for PM2 restart loops (`↺` count) before considering the change
+successful.
+
 ---
 
 ## 10. Backup and restore
 
-Before any migration that touches existing data:
+Before any migration that touches existing data, require a provider-managed
+encrypted backup and a successful isolated restore drill.
 
-```powershell
-node scripts/snapshot-data.mjs
-```
-
-Existing artefacts: `backups/db-snapshot-2026-11.sql` and JSON snapshots in
-`backups/`. Restore is manual by design — there is no automated rollback.
+The old local JSON snapshot is disabled and is not database backup evidence.
+No current Staging backup/restore drill is verified. See
+`docs/STAGING-PROVISIONING.md`.
 
 ---
 
@@ -349,8 +402,9 @@ Existing artefacts: `backups/db-snapshot-2026-11.sql` and JSON snapshots in
 | Order intake returns `422` | message has no known product code | publish products first; code is in the publish text |
 | Intake returns `needs_info` | colour/size missing | reply with the listed options |
 | Publish message has no code | product has no `code` yet | the endpoint assigns `BGZ-P<id>`; pass `code` to choose one |
-| Worker says dependency missing | Baileys not installed | `npm i @whiskeysockets/baileys` or use `WHATSAPP_TRANSPORT=mock` |
-| QR never appears | `WHATSAPP_TRANSPORT=mock` | set it to `baileys` |
+| Worker exits 78 | Meta provider is not explicitly enabled | set `WHATSAPP_PROVIDER=meta-cloud-api` and `WHATSAPP_META_ENABLED=true` only in an approved environment after schema/Staging gates; never use Baileys |
+| WhatsApp webhook `401` | App Secret mismatch or body re-serialised | update rotated `WHATSAPP_META_APP_SECRET` (canonical) and preserve raw request body |
+| WhatsApp Inbox `503 SCHEMA_NOT_READY` | target DB lacks schema 004 | apply only through the approved migration path for that environment |
 | Webhook `401 INVALID_SIGNATURE` | body was re-serialised or wrong secret | sign the exact raw bytes with `PAYMENT_WEBHOOK_SECRET` |
 | Webhook `503 WEBHOOK_NOT_CONFIGURED` | secret unset | set `PAYMENT_WEBHOOK_SECRET` (≥ 16 chars) |
 | Upload `400 Unsupported image` | file is not JPEG/PNG/WebP bytes | re-export the image; the check reads magic bytes |
@@ -371,15 +425,13 @@ uploads, health/metrics scraping and the post-deploy checklist.
 ## 13. ملخص عربي سريع
 
 1. `npm install` ثم انسخ `.env.example` إلى `.env` واضبط `DATABASE_URL` و`JWT_SECRET`.
-2. `npx prisma migrate deploy` ثم `npm run db:seed` (يطبع باسورد الأدمن مرة واحدة).
+2. الترحيلات معطلة في مسار المشروع المعتمد؛ لا تشغّل `prisma migrate` أو `db seed` حتى اعتماد إجراء Staging منفصل.
 3. `npm run dev` — وتأكد من `GET /health`.
-4. `npx vitest run` للاختبارات، و`npx tsx scripts/smoke-commerce.ts <باسورد-الأدمن>` للفحص الكامل.
-5. البوت: `npm i @whiskeysockets/baileys` ثم `WHATSAPP_TRANSPORT=baileys` وشغّل
-   `npx tsx scripts/whatsapp-worker.ts` وامسح الـ QR من رقم البوت مرة واحدة.
-   للتجربة بدون واتساب: `WHATSAPP_TRANSPORT=mock` + `POST /whatsapp/simulate`.
+4. `npx vitest run` للاختبارات. لا تعمل smoke إلا على Staging موثق؛ لا تمرر كلمة مرور في CLI.
+5. واتساب الرسمي يستقبل الرسائل ويعرضها في Inbox محليًا فقط عبر Quick Tunnel مؤقت؛ الإرسال الحقيقي معطّل. لا تفعّل الإرسال قبل تدوير App Secret وإضافة access token واعتماد migration/Staging/HTTPS دائم.
 6. غيّر باسورد الأدمن بعد أول دخول. لا ترفع `.env` ولا مجلد الجلسة على git.
 7. واجهة الإدارة جاهزة على `http://localhost:3000/admin/` (عربي RTL): طلبات،
    اعتماد/إلغاء/مرتجعات، منتجات ورفع صور، إشعارات، مالية وتصدير CSV، ومحاكاة واتساب.
-8. للتحقق من الواجهة: `npx tsx scripts/smoke-admin.ts <باسورد-الأدمن>`.
+8. تحقق الواجهة على Staging: `npm run smoke:admin`؛ أدخل كلمة المرور في prompt مخفي أو عبر secret manager.
 9. النشر: راجع `docs/DEPLOYMENT.md` (Docker أو PM2)، واضبط `PUBLIC_BASE_URL`
    و`PAYMENT_WEBHOOK_SECRET` و`METRICS_TOKEN` عند الحاجة.

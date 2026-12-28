@@ -16,9 +16,10 @@ newbagaza/
 ```powershell
 cd bagaza-backend
 npm install
-Copy-Item .env.example .env     # then edit DATABASE_URL and JWT_SECRET
-npx prisma migrate deploy
-npm run db:seed                 # prints the first admin password ONCE
+npx prisma generate
+# .env is untracked; migration and seed commands are intentionally disabled
+# in the current workflow. A fresh database needs the approved Staging
+# migration/seed procedure; the current local dev DB is already provisioned.
 npm run dev
 ```
 
@@ -55,14 +56,12 @@ npm run dev
 ```powershell
 cd bagaza-backend
 npm run build
-npx vitest run                                   # 147 tests, no database needed
-npx tsx scripts/smoke-auth.ts
-npx tsx scripts/smoke-commerce.ts <admin-password>   # 60 checks against the real DB
-npx tsx scripts/smoke-admin.ts <admin-password>      # SPA + auth + metrics
+npm run lint
+npx vitest run                                   # 30 files / 326 tests, no database needed
+node --check public/admin/app.js
 ```
 
-The smoke scripts tag everything they create and delete it in `finally`, so they
-leave the database exactly as they found it.
+The `smoke:*` scripts are Staging-gated checks and currently require an approved isolated Staging environment; do not run them against Production. The current local-dev WhatsApp state is documented in `bagaza-backend/docs/WHATSAPP-SETUP-CHECKLIST.md`: real inbound receiving → admin Inbox is verified on local dev, while migration 004 remains outside versioned migrations, secret rotation/access-token provisioning are pending, and live sending is disabled.
 
 ## Documentation
 

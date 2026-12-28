@@ -1,5 +1,9 @@
 # BAGAZA Production Readiness — 2026-11-15
 
+> Historical assessment. The approved 2026-12-11 release is WhatsApp-only,
+> COD-only, and has no commission system; its payment-provider readiness items
+> are excluded from current acceptance. See `docs/completion/MASTER_PLAN.md`.
+
 ## Executive summary
 
 The repository is a working TypeScript/Fastify backend with a server-rendered
@@ -94,10 +98,9 @@ Consequently the requirement for a complete API-backed admin console is not met.
 - Uploaded files live on local disk; persistent volume and backup are required.
 - No independent penetration test, dependency audit, browser XSS/CSRF review,
   upload abuse test, concurrency load test or production log review was run.
-- Docker entrypoint defaults `RUN_MIGRATIONS=true`. This runs schema migrations
-  at process startup. Under the stated rule forbidding unapproved production DB
-  changes, production startup must use a separately reviewed migration step or
-  explicitly set `RUN_MIGRATIONS=false`; no production migration was executed.
+- Historical finding: Docker migration-on-start behavior has since been changed.
+  Current entrypoint rejects any `RUN_MIGRATIONS` value other than `false`; see
+  the current migration gate and project status in `docs/database.md`.
 - `docs/DEPLOYMENT.md` says workflows exist, but `.github` is excluded by
   `.dockerignore` and no workflow files exist in the checked-out repository.
   Release/CI automation must be added or the deployment guide corrected before
@@ -191,8 +194,9 @@ Run these against staging with disposable records and accounts, not production.
    restoration drill.
 6. Automated authorization checks exist, but there is no security assessment or
    responsive browser E2E evidence.
-7. Docker auto-migration behaviour needs an explicit safe release procedure for
-   production.
+7. Historical Docker auto-migration finding is superseded: current startup
+   rejects migration flags, npm migration scripts are disabled, and production
+   migration workflows remain disabled pending a controlled external runner.
 
 **Decision: CONDITIONAL GO — staging and controlled internal pilot only.** The
 local code gates pass, but commercial production acceptance criteria that require

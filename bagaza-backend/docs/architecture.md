@@ -1,8 +1,11 @@
 # Architecture
 
-A single Fastify application backed by MySQL through Prisma, plus a separate
-worker process for WhatsApp. No microservices, no queues outside MySQL, and no
-in-memory state that matters.
+A single Fastify application backed by MySQL through Prisma, plus worker
+entrypoints. The official Meta Cloud API webhook/inbox path is implemented and
+verified for real inbound local development, and the optional outbox is gated by
+`WHATSAPP_LIVE_SEND_ENABLED=false`. The WhatsApp schema was applied manually to
+the local development database only and is not yet part of the versioned
+migration history.
 
 ```
 HTTP (Fastify)
@@ -14,21 +17,20 @@ HTTP (Fastify)
 
 public/admin/     Arabic RTL SPA served at /admin/ (vanilla JS, no build step)
 scripts/
-  whatsapp-worker.ts   Baileys socket + distribution loop
-  smoke-*.ts           end-to-end checks against the real database
-  db-inspect.mjs       safe schema inspection (db pull hangs)
+  whatsapp-worker.ts   official inbox worker when Meta is enabled; outbox send gated by live-send flag
+  prisma-staging-runner.mjs  read-only Staging preflight/status only
+  smoke-*.ts           gated Staging checks; never accept passwords as arguments
 ```
 
 ## Processes
 
 | Process | Entry point | Responsibility |
 | --- | --- | --- |
-| API | `dist/server.js` | HTTP, SPA, uploads, webhooks, migrations on boot (Docker) |
-| Worker | `scripts/whatsapp-worker.ts` | Baileys socket, inbound events, distribution queue |
+| API | `dist/server.js` | HTTP, SPA, uploads, payment webhook; no migrations on startup |
+| Worker | `scripts/whatsapp-worker.ts` | Consumes the durable Meta inbound inbox when enabled; outbox stays disabled with `WHATSAPP_LIVE_SEND_ENABLED=false` and sends only after explicit approval and complete provider config |
 
-Both share one MySQL database and one `.env`. The worker is the only process that
-holds a WhatsApp session; the API never talks to WhatsApp directly, so scaling the
-API cannot create two sessions for the same number.
+The API uses explicit runtime configuration. Staging Prisma commands do not load
+`.env`. No live WhatsApp session is held by the API or worker.
 
 ## Request path
 
@@ -42,8 +44,9 @@ API cannot create two sessions for the same number.
    `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `CONFLICT`,
    `INVALID_STATUS_TRANSITION`, …).
 
-The only routes outside the authenticated tree are `GET /health`, `GET /metrics`
-(unless `METRICS_TOKEN` is set), `/auth/*` and
+The only routes outside the authenticated tree include `GET /health`,
+`GET /metrics` (unless `METRICS_TOKEN` is set), `/auth/*`, the public signed
+Meta webhook `GET/POST /webhooks/whatsapp`, and
 `POST /webhooks/payments/:provider` (HMAC instead of a bearer token).
 
 ## Commerce model
@@ -81,25 +84,29 @@ approvals can never oversell the last unit.
 | Payment confirmations | `payment_intents.status` compare-and-set |
 | Broadcasts | `distribution_jobs.idempotency_key` (unique) |
 
-Each one is enforced by a database constraint, not by application memory, so it
-survives restarts and multiple API instances.
+Each listed key is enforced by a database constraint. WhatsApp inbound event
+dedupe prevents reprocessing the same stored message ID, but the existing table
+does not supply multi-worker leases or a durable retry schedule. Do not assume a
+provider webhook can yet be acknowledged safely or processed across replicas.
 
 ## WhatsApp
 
-`inbound.service.ts` is transport-agnostic: idempotency (`whatsapp_events`),
-phone normalisation, conversation state, deterministic intake, reply, outbound
-audit. The Baileys worker and `POST /whatsapp/simulate` call the same function, so
-the simulator exercises production logic.
+`inbound.service.ts` contains transport-agnostic order parsing and conversation
+logic, and `POST /whatsapp/simulate` exercises that application path. The former
+Baileys live transport is intentionally disabled. The official Meta adapter
+supports text/template request construction, webhook signature/challenge
+validation, and normalized message/status structures, but is not connected to
+Fastify, persistence, or a worker; mock tests are not Meta integration tests.
 
 Multi-turn state lives in `whatsapp_conversations`, keyed by phone with a
 30-minute TTL. A DM order waits for the address; a group order is created at once
 and the reply promises a private follow-up.
 
-Outbound group posts go through `distribution_jobs`: leased rows, retry with
-backoff, per-target circuit breaker, daily idempotency, and per-target
-`daily_cap` / `cooldown_seconds` / `rate_limit_per_min` limits that report explicit
-`skipped` reasons. The worker drains the queue with the same socket that receives
-messages.
+Outbound group posts are represented by the existing `distribution_jobs` queue,
+with leases, retries, circuit breakers, and rate limits. Its former Baileys
+sender is disabled. Meta's official platform now documents a Groups API; account
+eligibility and supported operations must be confirmed before that queue is
+connected to a provider.
 
 ## Payments
 

@@ -1,5 +1,10 @@
 # BAGAZA Staging Validation — 2026-11-15
 
+> Historical procedure below is superseded for migration execution by the
+> centralized gate described in `docs/database.md`. Do not use its old direct
+> `migrate deploy` or seed commands: the current approved migration scripts and
+> startup hook are disabled, and seed now requires the explicit staging gate.
+
 ## Outcome
 
 **Phase 2 resume attempt: BLOCKED before any database connection.** On the
@@ -102,6 +107,40 @@ There are no failed test scenarios in this phase; the DB-dependent scenarios
 were not attempted. No fixes were made because no runtime defect was established.
 
 ## Safe staging setup required to resume
+
+### Local disposable MySQL option
+
+The repository now has `compose.staging.yml`, which binds the database port to
+`127.0.0.1` and stores data in a separate `bagaza_mysql_staging` volume. Start it
+only when Docker Compose is available and you have supplied fresh staging-only
+credentials as environment variables. Do not put these credentials into the
+tracked repository. This local service has not been started in the current
+environment because Docker/MySQL executables are unavailable.
+
+The commerce smoke script retains its identity guard. Prisma migration commands
+now use the stronger centralized gate in `prisma.config.js`; no `.env` fallback
+is loaded. The gate requires `BAGAZA_ENVIRONMENT=STAGING`,
+`STAGING_EXPECTED_ENVIRONMENT=staging`, explicit migration and staging-only
+credential attestations, identical staging/configured URLs, expected host,
+schema and DB user, and a valid production host/domain denylist. The expected
+user and grants still require independent provisioning evidence.
+
+When Docker Compose is available, set the local staging-only DB variables and
+start only the isolated MySQL service:
+
+```powershell
+$env:STAGING_EXPECTED_SCHEMA = 'bagaza_staging'
+$env:STAGING_DB_USER = 'bagaza_stage'
+$env:STAGING_DB_PASSWORD = '<fresh-local-secret>'
+$env:STAGING_DB_ROOT_PASSWORD = '<fresh-local-root-secret>'
+docker compose -f compose.staging.yml up -d mysql-staging
+```
+
+The compose file binds `3307` to `127.0.0.1`; it does not start the application
+or run migrations. Migration npm scripts and startup migration are currently
+disabled. Follow `docs/completion/SUPPLIER-ACTIVATION-REVIEW.md` for the
+prepared, unexecuted, staging-only supplier procedure. Do not use the historical
+direct migration/seed commands that appeared in earlier versions of this guide.
 
 1. Provision a **new, empty MySQL 8.x database** on a staging instance/account
    that is separate from production. Do not clone production customer data.

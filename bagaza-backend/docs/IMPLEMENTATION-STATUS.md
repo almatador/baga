@@ -1,6 +1,17 @@
 # BAGAZA — Implementation Status
 
-Last updated: 2026-11-15
+> **Current release scope (approved 2026-12-11):** WhatsApp-only customer sales,
+> COD-only collection for new orders, and no commission system. This document
+> contains historical descriptions of prepaid payment functionality; payment
+> records and reusable code remain, but they are not release requirements.
+
+Last reviewed: 2026-12-26 (WhatsApp local receiving update; sections below remain historical snapshots)
+
+> **WhatsApp update 2026-12-26:** official Meta inbound webhook → durable worker → Arabic admin Inbox verified on the local development machine with a real message. Migration 004 was applied manually to the local dev DB only and is still outside `prisma/migrations/`. Live sending stays disabled; secret rotation and `WHATSAPP_META_ACCESS_TOKEN` are pending, and isolated Staging/Production validation has not run. Current verification: build, lint, SPA syntax, and **30 files / 326 tests** pass. Older status/test figures below are historical.
+
+> Current correction: historical database and browser smoke results below are
+> not evidence of the current Staging environment. Prisma migrations/seeding are
+> disabled, and no current Staging DB or backup/restore drill is verified.
 
 This file is the honest scoreboard: what is **done and verified**, what is
 **built but not yet proven**, and what is **not started**.
@@ -20,10 +31,10 @@ Verification on 2026-11-15:
 
 - `npm run build` — clean.
 - `npx vitest run` — **147 tests green** (7 files).
-- `npx tsx scripts/smoke-commerce.ts <password>` — **60 checks green** against the
+- `npx tsx scripts/smoke-commerce.ts` — **60 checks green** against the
   real database, including conversational intake, idempotency, returns, payment
   intents, notifications, image upload, CSV exports, metrics and distribution caps.
-- `npx tsx scripts/smoke-admin.ts <password>` — SPA + auth + metrics served.
+- `npx tsx scripts/smoke-admin.ts` — SPA + auth + metrics served.
 
 ---
 
@@ -104,7 +115,11 @@ Verification on 2026-11-15:
 - [x] Group messages create the order immediately and promise a private follow-up;
       DMs collect the address first.
 - [x] `POST /whatsapp/simulate` runs the exact production code path.
-- [x] Baileys worker with QR flow, reconnect, mock transport.
+- [x] Offline simulation and deterministic inbound handler.
+- [ ] Official Meta Cloud API provider wiring: provider interface, mock adapter,
+      text/template request builder, signature/challenge verification and event
+      normalizer are implemented and offline-tested; webhook route, durable
+      inbox/outbox, workers, admin conversation UI and real delivery are not.
 - [x] Broadcast queue: leases, retries, circuit breaker, per-target
       `daily_cap` / `cooldown_seconds` / `rate_limit_per_min` with explicit
       `skipped` reasons and `nextRunAt`.
@@ -119,10 +134,11 @@ Verification on 2026-11-15:
       details, approve/cancel/advance/assign/dispatch/return, payment intents),
       products (search, publish preview, image upload), notifications, finance
       (balances, ledger, CSV downloads), WhatsApp simulator + event log.
-- [x] Dockerfile + entrypoint (runs `prisma migrate deploy` on boot), `.dockerignore`.
+- [x] Dockerfile + entrypoint; startup migrations reject, direct Prisma uses a
+      fail-closed config gate, and the approved runner is read-only only.
 - [x] `ecosystem.config.cjs` for PM2 (API + worker).
-- [x] GitHub Actions: CI (install → generate → build → tests) and
-      `release.yml` (Docker image to GHCR on tags).
+- [ ] CI/release workflows: no `.github/workflows` files were found during the
+      2026-12-12 repository review; this historical claim is unverified.
 - [x] Docs: RUNBOOK, DEPLOYMENT, api, architecture, database.
 
 ---
@@ -131,8 +147,8 @@ Verification on 2026-11-15:
 
 | Area | Status | What is missing |
 | --- | --- | --- |
-| Baileys transport | Code complete, **never connected** | `npm i @whiskeysockets/baileys`, one QR scan on the bot phone, a real inbound message |
-| Payment providers | Provider-agnostic intents + signed webhook | Real merchant credentials and provider-specific payload mapping |
+| Meta WhatsApp | Provider primitives only; live worker disabled | Complete durable inbox/outbox + route/API/UI; provision Meta app/phone/secrets/templates and prove a Staging round trip |
+| Payment providers | Historical provider-agnostic intents + signed webhook | Out of current COD-only release scope; no credentials or sandbox required |
 | Supplier confirmation | Endpoints + statuses + notifications | Not exercised against a real supplier |
 | Circuit breaker | Implemented | Not yet tripped by a failing real group |
 | Frontend | Admin SPA complete | No customer-facing storefront (one-store WhatsApp business) |
@@ -175,9 +191,9 @@ Verification on 2026-11-15:
 cd bagaza-backend
 npm run build
 npx vitest run
-npx tsx scripts/smoke-auth.ts
-npx tsx scripts/smoke-commerce.ts <admin-password>
-npx tsx scripts/smoke-admin.ts <admin-password>
+npm run smoke:auth
+npm run smoke:commerce
+npm run smoke:admin
 ```
 
 ---
@@ -185,11 +201,15 @@ npx tsx scripts/smoke-admin.ts <admin-password>
 ## 7. What the owner needs to do
 
 1. Change the initial admin password.
-2. Install Baileys (`npm i @whiskeysockets/baileys`) and scan the QR with the bot
-   number; set `WHATSAPP_TRANSPORT=baileys`.
-3. Add the real WhatsApp group JIDs as `platform_targets` (`active = 1`) and set
-   each target's caps (`daily_cap`, `cooldown_seconds`, `rate_limit_per_min`).
+2. Provision an official Meta WhatsApp Business app, dedicated number, phone-number ID,
+   supported Graph API version, scoped token, App Secret, webhook verify token,
+   approved templates, public HTTPS callback, and a Staging recipient. Keep live
+   delivery disabled until the durable outbox and webhook verification pass.
+3. Confirm account eligibility and the supported Meta Groups API before migrating
+   legacy group distribution. Do not enable Baileys or unofficial automation.
 4. Set `PUBLIC_BASE_URL` so uploaded images get absolute URLs in WhatsApp.
-5. Provide payment provider credentials + `PAYMENT_WEBHOOK_SECRET`, and point the
-   provider webhook at `POST /webhooks/payments/<provider>`.
-6. Open `/admin/` and confirm the SPA loads behind the real domain/HTTPS.
+5. Open `/admin/` and confirm the SPA loads behind the real domain/HTTPS.
+
+Online payment provider credentials and `PAYMENT_WEBHOOK_SECRET` are not
+required for the current COD-only release. Historical payment reconciliation
+remains available for existing records.

@@ -2,6 +2,8 @@
 
 > مرجع: تصور BAGAZA الكامل + الكود الفعلي في `bagaza-backend` بتاريخ 2026-11-13.
 > الغرض: تحديد ما هو **جاهز**، وما هو **ناقص**، وما **يجب إعادة بنائه** قبل كتابة أي سطر جديد.
+>
+> هذا تحليل تاريخي لا يعكس نطاق الإطلاق الحالي. قرار 2026-12-11: WhatsApp فقط، COD فقط، لا عمولات؛ راجع `docs/completion/MASTER_PLAN.md`.
 
 ---
 
@@ -30,7 +32,7 @@
 | القرار | اختيارك | الأثر المباشر على التصميم |
 |---|---|---|
 | التوريد | الاثنين حسب المنتج | `products.availability_mode` ∈ `stock` \| `supplier` \| `both` + `supplier_qty` لكل variant |
-| التحصيل | COD + دفع مسبق | `payment_method` ∈ `cod` \| `prepaid` و `payment_status` مستقل عن حالة الطلب |
+| التحصيل (تاريخي) | COD + دفع مسبق | superseded by COD-only release decision 2026-12-11 |
 | التوصيل | موصلون تابعون للشركة | `delivery_agents` + `deliveries` + تسوية تحصيل — بدون تكامل شركات شحن |
 | الاعتماد | مورد يؤكد ← ثم أدمن يعتمد | **كل** طلب يمر ببوابتين بشريتين ← مركز العمليات إجباري + سياسات timeout |
 | التسعير | سعر شراء/بيع ثابت يدوي | لازم حماية ربحية (`sell_price >= cost`) + snapshot للسعر وقت البيع |
@@ -114,7 +116,7 @@
 | **Conversations / Intake** | 🔴 15% | تخزين رسائل | استقبال، فهم، ربط بالمنتج، draft order |
 | **Customers CRM** | 🟡 40% | CRUD + بحث + إحصاء أساسي | تصنيف، history، أرقام بديلة، منع تكرار الأرقام |
 | **Deliveries** | ⚫ 0% | لا شيء | agents, deliveries, proof, collection |
-| **Finance** | 🔴 20% | `supplier_orders/payments/debts` | ledger، COGS، تكلفة توصيل، عمولات، تسويات، استرداد |
+| **Finance** | 🔴 20% | `supplier_orders/payments/debts` | ledger، COGS، مصروفات توصيل، تسويات COD، مستحقات الموردين، استرداد؛ لا عمولات |
 | **Analytics** | 🔴 10% | 6 أرقام | كل التقارير في §18 من التصور |
 | **Automation Rules** | ⚫ 0% | لا شيء | trigger/condition/action/retry/log |
 | **Notifications** | ⚫ 0% | audit_logs فقط | مركز إشعارات + قنوات |

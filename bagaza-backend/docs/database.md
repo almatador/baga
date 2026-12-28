@@ -1,6 +1,9 @@
 # Database
 
-MySQL 8, accessed through Prisma. 58 models in `prisma/schema.prisma`.
+MySQL 8, accessed through Prisma. The live model definitions are in
+[`prisma/schema.prisma`](../prisma/schema.prisma); Prisma validate is the
+schema syntax gate. Generated model count changes with the checked-in schema;
+consult that file rather than relying on a hard-coded count.
 
 ## Migrations (forward-only)
 
@@ -10,17 +13,35 @@ MySQL 8, accessed through Prisma. 58 models in `prisma/schema.prisma`.
 | `20261114010000_auth_and_commerce_core` | auth, variants, order items, history, deliveries, settlements, ledger, WhatsApp, distribution |
 | `20261115000000_operations_extensions` | conversation state, admin notifications, order returns, payment intents, `orders.idempotency_key` |
 
-The third migration is **purely additive**: it creates four tables and one unique
-column/index. It contains no `DROP`, no column type change and no data rewrite,
-so it is safe to apply on a live database with `npx prisma migrate deploy`.
+`docs/completion/MASTER_PLAN.md` and `docs/completion/BLOCKERS.md` track the
+SQL under `prisma/proposed-migrations/`. These files are not Prisma migrations
+and must not be applied as part of normal deploys. Exception in status only:
+`004_whatsapp_inbox_outbox.sql` was applied manually to the local development
+database on 2026-12-26 and is not recorded in `_prisma_migrations`; do not re-run
+it there. It has not been applied to Staging or Production. The other proposals
+remain unapplied.
 
-```powershell
-npx prisma migrate deploy     # apply
-npx prisma generate           # regenerate client
-```
+The third migration was designed as additive, but that is not authorization to
+apply it to a live database. Validate migrations on isolated staging first and
+obtain explicit approval before any production application. Container startup
+rejects migration requests entirely in the current workflow.
 
-Never edit an applied migration and never add a `DROP` without a backup and
-explicit approval. Add a new migration instead.
+Migration commands are disabled in the approved workflow. `npm run prisma:migrate`,
+`npm run prisma:deploy`, and Docker startup fail closed. Direct Prisma database
+commands load `prisma.config.js`, which requires explicit Staging identity,
+matching URLs, a staging-only database-user attestation, approval flags, and a
+valid production-host denylist. Prisma CLI does not load `.env` implicitly.
+Using `--config` to select another configuration is unsupported and outside the
+protected workflow; do not use it for database commands. The supplier proposal
+is not yet installed under `prisma/migrations/`.
+
+`npx prisma generate` and `npx prisma validate` are non-connecting schema tools;
+the Prisma schema still requires `DATABASE_URL` to be set, so use an explicitly
+synthetic URL for those commands when no real environment is intended.
+
+Never edit an applied migration or apply a production migration without explicit
+approval. Prepare schema changes as additive proposals until reviewed. A backup
+does not replace approval or staging validation.
 
 ## Important tables
 
@@ -35,6 +56,8 @@ explicit approval. Add a new migration instead.
 | WhatsApp | `whatsapp_events` (idempotency), `whatsapp_messages`, `whatsapp_sessions`, `whatsapp_groups`, `whatsapp_conversations` (multi-turn state, 30-min TTL) |
 | Distribution | `platform_targets`, `distribution_jobs`, `distribution_attempts`, `product_group_sends` |
 | Operations | `admin_notifications` (unread badge polling) |
+| Settings / audit | `conversation_settings`, `whatsapp_settings`, `audit_logs` |
+| Analytics / AI | Existing order, delivery, ledger, conversation tables; AI job metadata is local JSON, not a DB table |
 
 ### Concurrency & idempotency columns
 
@@ -68,18 +91,36 @@ Rows are deleted when the flow completes, is cancelled, or expires.
 
 ## Safe inspection
 
-`prisma db pull` hangs on this instance. Use:
+Use the centralized read-only Staging preflight only after the dedicated target
+is provisioned and its environment identity is explicitly supplied:
 
 ```powershell
-node scripts/db-inspect.mjs      # tables, columns, indexes via $queryRawUnsafe
-node scripts/snapshot-data.mjs   # JSON export into backups/
+npm run staging:preflight
+npm run prisma:staging:status
 ```
 
-Before any data-touching migration, take a snapshot first. Restore is manual
-(`backups/db-snapshot-2026-11.sql` is the known-good artefact).
+These commands connect to the database, so they were not run without verified
+Staging credentials. Preflight runs only SELECT/SHOW statements and reports
+identity, grants, MySQL version, and migration state. Migration status does not
+apply SQL. The old `db-inspect.mjs`/`snapshot-data.mjs` entrypoints are disabled;
+the latter exported PII and is not backup evidence. No recent Staging backup or
+restore drill is verified. Before mutation, use an encrypted provider backup
+and prove restore into a second isolated Staging target.
 
 ## Connection limits
 
-The managed MySQL plan allows very few connections. Always use the shared Prisma
-singleton and keep `connection_limit=5` (or lower) in `DATABASE_URL`. Details and
-symptoms: [`RUNBOOK.md`](./RUNBOOK.md) §9.
+The managed MySQL plan allows very few simultaneous connections (observed:
+`max_user_connections = 5`). `connection_limit` is per Prisma client process, so
+the old shared `connection_limit=5` let the API and the WhatsApp worker attempt
+up to ten connections and hit the account cap. Always use the shared Prisma
+singleton; `src/core/database/connection-url.ts` caps each process pool (default
+`2`; `ecosystem.config.cjs` sets API `3` + worker `1` = `4`, leaving headroom for
+one preflight/read-only script). Keep `DATABASE_URL`'s `connection_limit` at `2`
+or lower for Prisma CLI/tools. Details, safe MySQL checks, and PM2 steps:
+[`RUNBOOK.md`](./RUNBOOK.md) §9.
+
+## Proposed supplier and automation schema changes
+
+`suppliers.is_active` and `suppliers.updated_at` are present in Prisma schema; forward/rollback SQL is in `prisma/proposed-migrations/001_supplier_is_active.sql` and `001_supplier_is_active.rollback.sql`. They have not been applied to any database.
+
+`automation_rules`, `automation_events`, and `automation_runs` are present in Prisma schema with proposed SQL and rollback in `prisma/proposed-migrations/002_automation_rules.sql` and `002_automation_rules.rollback.sql`. These models are design/storage only; no event producer, fan-out worker, rule executor, or UI is implemented. Do not run either migration without owner approval.

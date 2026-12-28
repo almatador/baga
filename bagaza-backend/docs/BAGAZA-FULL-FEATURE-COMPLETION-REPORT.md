@@ -2,6 +2,22 @@
 
 Date: 2026-11-16
 
+> **STATUS UPDATE — 2026-12-11:** This report is historical. The live source of
+> truth is [`docs/completion/MASTER_PLAN.md`](./completion/MASTER_PLAN.md) and
+> the other files in `docs/completion/`.
+>
+> Implemented after this report was written: AI Product Studio (local tools +
+> provider adapter), Automation Center monitoring, Analytics workspace with real
+> conversion, Finance workspace + trial balance, Settings screen, Audit Log
+> screen, product variants and inventory filters, supplier/delivery/user
+> management screens, and audit logging for sensitive operations.
+>
+> Still blocked or unfinished is listed honestly in
+> [`docs/completion/BLOCKERS.md`](./completion/BLOCKERS.md) and
+> [`docs/completion/PROGRESS.md`](./completion/PROGRESS.md) — notably real
+> Baileys/WhatsApp provider credentials, external AI credentials, supplier
+> activation migration, automation rules migration and production hosting.
+
 ## Executive summary
 
 This delivery improves the existing Arabic RTL operations dashboard and adds
@@ -28,7 +44,7 @@ No database, production system, external provider, or staging system was used.
 | User workspace | IMPLEMENTED_NOT_INTEGRATION_TESTED | Read-only users and role counts from existing APIs; create/edit screens remain absent |
 | Finance, notifications and WhatsApp | PARTIALLY_IMPLEMENTED | Existing views retained. Live WhatsApp/provider execution not validated |
 | AI Product Studio | NOT_IMPLEMENTED | No image-processing backend or provider adapter found; no mock results presented |
-| Advanced reporting, automation rules, full accounting | NOT_IMPLEMENTED / PARTIALLY_IMPLEMENTED | Required data and execution APIs are absent or intentionally narrower |
+| Advanced reporting, automation rules, full accounting | NOT_IMPLEMENTED / PARTIALLY_IMPLEMENTED | Automation execution APIs are absent; commissions are excluded; accounting remains within documented ledger scope |
 
 ## Dashboard pages
 
@@ -104,7 +120,7 @@ views.
 - Staging-only MySQL URL plus expected host/schema identity and a dedicated DB
   user, before DB integration work. See `docs/STAGING-VALIDATION-2026-11-15.md`.
 - Dedicated WhatsApp phone/session and group membership for live WhatsApp tests.
-- Payment provider sandbox credentials and a provider-specific payload mapping.
+- No online payment provider is needed for the current release (COD-only).
 - A selected image AI provider and credentials before implementing AI operations.
 
 ## Remaining user actions
@@ -113,8 +129,7 @@ views.
 2. Select an AI provider and image-processing requirements; no AI output exists.
 3. Connect WhatsApp on a dedicated test number and register test groups before
    validating real messaging.
-4. Select a payment provider and provide sandbox credentials for integration.
-5. Review new dashboard pages in browser at desktop/tablet/mobile sizes and report
+4. Review new dashboard pages in browser at desktop/tablet/mobile sizes and report
    visual or workflow issues. Do not use live customer/order data for tests.
 
 ## Production blockers
@@ -130,3 +145,19 @@ views.
 **Overall result: PARTIALLY_IMPLEMENTED.** The dashboard and several real-data
 workspaces are improved and local quality gates pass. BAGAZA is not ready for a
 production go decision based on this work.
+
+## Current-state addendum — 2026-12-11
+
+This original report is retained as a historical Phase 3 snapshot. The current
+implementation has since added route-backed settings/audit screens, Trial
+Balance, real WhatsApp-to-order conversion, AI image jobs with optional local
+file persistence, supplier and delivery-agent analytics, expanded supplier
+history, customer payment history, and a manual order workflow. Production CORS
+is same-origin by default with an explicit allowlist option. Payment webhooks
+now match provider and supplied amount to the intent. See
+[`completion/MASTER_PLAN.md`](./completion/MASTER_PLAN.md),
+[`completion/BLOCKERS.md`](./completion/BLOCKERS.md), and
+[`INTEGRATIONS.md`](./INTEGRATIONS.md) for current evidence and external
+requirements. Local validation currently passes 188 tests; a credentialed
+browser pass and database-backed commerce run remain blocked until an admin
+credential and isolated staging DB are available.
