@@ -69,6 +69,7 @@ The `smoke:*` scripts are Staging-gated checks and currently require an approved
 | --- | --- |
 | [`bagaza-backend/docs/RUNBOOK.md`](bagaza-backend/docs/RUNBOOK.md) | install, migrate, run, WhatsApp worker, daily operations, incidents |
 | [`bagaza-backend/docs/DEPLOYMENT.md`](bagaza-backend/docs/DEPLOYMENT.md) | Docker, PM2, Nginx, webhooks, uploads, scraping, checklist |
+| [`bagaza-backend/docs/RAILWAY.md`](bagaza-backend/docs/RAILWAY.md) | Railway Root Directory, Dockerfile, service variables, fresh-database bootstrap |
 | [`bagaza-backend/docs/IMPLEMENTATION-STATUS.md`](bagaza-backend/docs/IMPLEMENTATION-STATUS.md) | what is done, proven, and still missing |
 | [`bagaza-backend/docs/api.md`](bagaza-backend/docs/api.md) | route index and newest endpoint contracts |
 | [`bagaza-backend/docs/architecture.md`](bagaza-backend/docs/architecture.md) | how the pieces fit together |

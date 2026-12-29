@@ -49,13 +49,20 @@ node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"
 
 ### 3.1 Apply migrations
 
-Migrations are forward-only and already applied to the current database. To
-apply them to a fresh database:
+Migrations are forward-only and already applied to the current database.
 
-Migration commands are disabled in the approved workflow. Do not run direct
-Prisma migration or database mutation commands until the Staging gate and a
-separately approved procedure are available. See `docs/database.md` for the
-required explicit identity and why alternate Prisma configs are unsupported.
+For a brand-new **empty** database (for example a new Railway MySQL service),
+use the guarded one-time bootstrap in [`RAILWAY.md`](./RAILWAY.md):
+`npx tsx scripts/bootstrap-fresh-database.ts --apply` with
+`BAGAZA_FRESH_DB_BOOTSTRAP_APPROVED=true`. It applies the schema snapshot
+`prisma/bootstrap/fresh-install.sql`, refuses any non-empty schema, and is never
+run at application startup. Do not use it on an existing database.
+
+For other databases, migration commands remain disabled in the approved
+workflow. Do not run direct Prisma migration or database mutation commands until
+the Staging gate and a separately approved procedure are available. See
+`docs/database.md` for the required explicit identity and why alternate Prisma
+configs are unsupported.
 For non-connecting schema validation/generation, provide a synthetic local
 `DATABASE_URL`; never source it implicitly from `.env` for migration work.
 

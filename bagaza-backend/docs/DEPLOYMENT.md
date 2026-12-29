@@ -1,6 +1,8 @@
 # BAGAZA — Deployment
 
-Two supported paths: **Docker** (recommended) and **PM2 on a VPS**.
+Two supported paths: **Docker** (recommended, including Railway — see
+[`RAILWAY.md`](./RAILWAY.md) for Root Directory, variables, and the guarded
+fresh-database bootstrap) and **PM2 on a VPS**.
 
 The API and its background workers are separate processes. Live WhatsApp
 delivery is disabled until the official Meta Cloud API, durable inbox/outbox,
@@ -73,7 +75,7 @@ docker run -d --name bagaza-worker \
   node_modules/tsx/dist/cli.mjs scripts/whatsapp-worker.ts
 ```
 
-The worker uses the official Meta Cloud API only; there is no QR pairing or session volume. It exits with code `78` unless `WHATSAPP_PROVIDER=meta-cloud-api` and `WHATSAPP_META_ENABLED=true`. With Meta enabled it processes the durable inbox; the outbox remains disabled while `WHATSAPP_LIVE_SEND_ENABLED=false` and is drained only after separate approval enables live sending and complete provider credentials are present. The target database must contain schema 004; that schema was applied manually only to the local development DB and is not yet part of the versioned migration history, so do not enable this container in Staging/Production until the migration and Meta gates are approved.
+The worker uses the official Meta Cloud API only; there is no QR pairing or session volume. It exits with code `78` unless `WHATSAPP_PROVIDER=meta-cloud-api` and `WHATSAPP_META_ENABLED=true`. With Meta enabled it processes the durable inbox; the outbox remains disabled while `WHATSAPP_LIVE_SEND_ENABLED=false` and is drained only after separate approval enables live sending and complete provider credentials are present. The target database must contain the schema-004 tables; a fresh database created with the reviewed fresh-install snapshot already includes them, while the legacy local development database received 004 manually and is not recorded in `_prisma_migrations`. Do not enable live delivery in Staging/Production until the migration and Meta gates are explicitly approved.
 
 ### Compose sketch
 

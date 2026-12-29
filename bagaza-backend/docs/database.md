@@ -26,6 +26,17 @@ apply it to a live database. Validate migrations on isolated staging first and
 obtain explicit approval before any production application. Container startup
 rejects migration requests entirely in the current workflow.
 
+### Fresh empty database
+
+Replaying the historical migration files from zero is not valid: the baseline
+file already contains some columns that a later migration adds again. For a
+brand-new empty database only (for example a new Railway MySQL service), use the
+reviewed snapshot `prisma/bootstrap/fresh-install.sql` generated from the current
+`prisma/schema.prisma`, via the guarded one-time script described in
+[`RAILWAY.md`](./RAILWAY.md). The script requires explicit approval, refuses any
+schema containing existing tables, verifies the 72 expected tables, and is never
+called by application startup. Existing databases must not use it.
+
 Migration commands are disabled in the approved workflow. `npm run prisma:migrate`,
 `npm run prisma:deploy`, and Docker startup fail closed. Direct Prisma database
 commands load `prisma.config.js`, which requires explicit Staging identity,
