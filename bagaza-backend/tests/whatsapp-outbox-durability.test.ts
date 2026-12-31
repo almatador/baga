@@ -15,7 +15,10 @@ import {
 } from '../src/domains/whatsapp/services/outbox.service.js';
 import { WhatsAppProviderError, type WhatsAppProvider } from '../src/domains/whatsapp/providers/meta-cloud-api.js';
 
-function setTransactionMocks(message: Record<string, unknown>) {
+function setTransactionMocks(
+  message: Record<string, unknown>,
+  maxAttemptNo: number | null = null,
+) {
   const tx = {
     whatsapp_messages: {
       updateMany: vi.fn().mockImplementation(async ({ data }) => {
@@ -25,6 +28,7 @@ function setTransactionMocks(message: Record<string, unknown>) {
       findUnique: vi.fn().mockResolvedValue(message),
     },
     whatsapp_delivery_attempts: {
+      aggregate: vi.fn().mockResolvedValue({ _max: { attempt_no: maxAttemptNo } }),
       create: vi.fn().mockResolvedValue({}),
       update: vi.fn().mockResolvedValue({}),
       updateMany: vi.fn().mockResolvedValue({ count: 1 }),
@@ -88,6 +92,56 @@ describe('durable WhatsApp outbox', () => {
     });
     expect(tx.whatsapp_delivery_attempts.update).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({ outcome: 'accepted', provider_message_id: 'wamid.accepted-1' }),
+    }));
+  });
+
+  it('allocates the next delivery attempt number when an earlier attempt already exists', async () => {
+    const now = new Date('2026-01-01T12:00:00.000Z');
+    const queued = candidate(0);
+    setQueuedCandidate(queued);
+    const tx = setTransactionMocks(
+      { ...queued, attempts: 1, status: 'sending', lock_token: null },
+      1,
+    );
+    const provider: WhatsAppProvider = {
+      sendText: vi.fn().mockRejectedValue(new WhatsAppProviderError(
+        'authorization error',
+        'rejected',
+        '100',
+        false,
+        400,
+      )),
+      sendTemplate: vi.fn(),
+    };
+
+    await expect(processWhatsappOutboxBatch(provider, { now })).resolves.toEqual([
+      { id: 41, status: 'failed' },
+    ]);
+
+    expect(tx.whatsapp_delivery_attempts.aggregate).toHaveBeenCalledWith({
+      where: { message_id: 41 },
+      _max: { attempt_no: true },
+    });
+    expect(tx.whatsapp_delivery_attempts.create).toHaveBeenCalledWith({
+      data: {
+        message_id: 41,
+        attempt_no: 2,
+        outcome: 'sending',
+        started_at: now,
+      },
+    });
+    expect(tx.whatsapp_delivery_attempts.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: {
+        message_id_attempt_no: {
+          message_id: 41,
+          attempt_no: 2,
+        },
+      },
+      data: expect.objectContaining({
+        outcome: 'rejected',
+        error_code: '100',
+        http_status: 400,
+      }),
     }));
   });
 

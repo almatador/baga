@@ -870,7 +870,6 @@ describe('WhatsApp Control Center routes', () => {
       where: { id: 9, status: 'failed', direction: 'outbound' },
       data: {
         status: 'queued',
-        attempts: 0,
         next_attempt_at: expect.any(Date),
         locked_at: null,
         lock_token: null,
@@ -879,6 +878,9 @@ describe('WhatsApp Control Center routes', () => {
         error_message: null,
       },
     });
+    expect(
+      prismaMock.whatsapp_messages.updateMany.mock.calls.at(-1)?.[0].data,
+    ).not.toHaveProperty('attempts');
     expect(prismaMock.whatsapp_messages.create).not.toHaveBeenCalled();
 
     prismaMock.whatsapp_events.findUnique.mockResolvedValue({ id: 101n, status: 'pending', attempts: 0 });

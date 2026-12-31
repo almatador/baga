@@ -19,6 +19,12 @@ export type OutboxResult = {
   status: 'accepted' | 'failed' | 'unknown' | 'retry' | 'skipped';
 };
 
+type ClaimedOutboxMessage = Prisma.whatsapp_messagesGetPayload<{
+  include: { threads: { select: { last_inbound_at: true } } };
+}> & {
+  delivery_attempt_no: number;
+};
+
 export type ApprovedTemplate = { name: string; language: string };
 
 export function jidFromPhone(phone: string): string | null {
@@ -185,7 +191,7 @@ export async function processWhatsappOutboxBatch(
 async function claimOutboxMessage(
   candidate: Awaited<ReturnType<typeof prisma.whatsapp_messages.findMany>>[number],
   now: Date,
-) {
+): Promise<ClaimedOutboxMessage | null> {
   const lockToken = randomUUID();
   return prisma.$transaction(async (tx) => {
     const updated = await tx.whatsapp_messages.updateMany({
@@ -211,20 +217,30 @@ async function claimOutboxMessage(
       include: { threads: { select: { last_inbound_at: true } } },
     });
     if (!message || message.lock_token !== lockToken) return null;
+
+    // The message row is locked by the update above, so attempt numbers are
+    // serialized per message. Derive the next number from the immutable history
+    // instead of message.attempts, which may be lower after manual reprocessing.
+    const latestAttempt = await tx.whatsapp_delivery_attempts.aggregate({
+      where: { message_id: message.id },
+      _max: { attempt_no: true },
+    });
+    const deliveryAttemptNo = (latestAttempt._max.attempt_no ?? 0) + 1;
+
     await tx.whatsapp_delivery_attempts.create({
       data: {
         message_id: message.id,
-        attempt_no: message.attempts,
+        attempt_no: deliveryAttemptNo,
         outcome: 'sending',
         started_at: now,
       },
     });
-    return message;
+    return { ...message, delivery_attempt_no: deliveryAttemptNo };
   });
 }
 
 async function finishAttempt(
-  message: NonNullable<Awaited<ReturnType<typeof claimOutboxMessage>>>,
+  message: ClaimedOutboxMessage,
   result: {
     outcome: 'accepted' | 'rejected' | 'unknown';
     status: 'accepted' | 'queued' | 'failed' | 'unknown';
@@ -261,7 +277,12 @@ async function finishAttempt(
       });
     }
     await tx.whatsapp_delivery_attempts.update({
-      where: { message_id_attempt_no: { message_id: message.id, attempt_no: message.attempts } },
+      where: {
+        message_id_attempt_no: {
+          message_id: message.id,
+          attempt_no: message.delivery_attempt_no,
+        },
+      },
       data: {
         outcome: result.outcome,
         provider_message_id: result.providerMessageId,
@@ -301,7 +322,7 @@ async function markExpiredSendsUnknown(now: Date) {
       });
       if (updated.count !== 1) return;
       await tx.whatsapp_delivery_attempts.updateMany({
-        where: { message_id: message.id, attempt_no: message.attempts, finished_at: null },
+        where: { message_id: message.id, outcome: 'sending', finished_at: null },
         data: { outcome: 'unknown', error_code: 'outcome_unknown', finished_at: now },
       });
     });

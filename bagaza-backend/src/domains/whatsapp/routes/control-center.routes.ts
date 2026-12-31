@@ -1268,7 +1268,6 @@ export async function registerWhatsappControlCenterRoutes(app: FastifyInstance) 
       where: { id, status: 'failed', direction: 'outbound' },
       data: {
         status: 'queued',
-        attempts: 0,
         next_attempt_at: new Date(),
         locked_at: null,
         lock_token: null,
