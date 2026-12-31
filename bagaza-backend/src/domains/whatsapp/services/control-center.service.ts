@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { Prisma } from '@prisma/client';
+import type { Prisma, PrismaClient } from '@prisma/client';
 import { prisma } from '../../../core/database/index.js';
 import {
   defaultBusinessHours,
@@ -64,12 +64,14 @@ export async function resolveAutomationDecision(input: {
   text: string;
   isGreeting: boolean;
   now?: Date;
+  db?: PrismaClient | Prisma.TransactionClient;
 }): Promise<AutomationDecision | null> {
+  const db = input.db ?? prisma;
   try {
-    const row = await prisma.whatsapp_automation_settings.findFirst({ orderBy: { id: 'asc' } });
+    const row = await db.whatsapp_automation_settings.findFirst({ orderBy: { id: 'asc' } });
     const settings = automationSettingsView(row);
 
-    const triggers = await prisma.whatsapp_keyword_triggers.findMany({
+    const triggers = await db.whatsapp_keyword_triggers.findMany({
       where: { is_active: true },
       orderBy: [{ priority: 'desc' }, { id: 'asc' }],
       take: 100,

@@ -126,7 +126,11 @@ After the bootstrap and deploy restart:
 - `WHATSAPP_LIVE_SEND_ENABLED` remains `false`; `/dashboard/health` or the
   Control Center health endpoint reports live sending disabled.
 
-## 4. Optional WhatsApp worker service
+## 4. WhatsApp worker service (required for inbox and automatic replies)
+
+The API service only serves HTTP. Meta webhook events, inbound message
+persistence, automatic replies, and outbound sending are all processed by a
+separate worker service.
 
 Create a second Railway service from the same repository, with the same Root
 Directory and Dockerfile, but override the start command:
@@ -135,12 +139,32 @@ Directory and Dockerfile, but override the start command:
 node node_modules/tsx/dist/cli.mjs scripts/whatsapp-worker.ts
 ```
 
-Share the API's `DATABASE_URL` and keep `WHATSAPP_PROVIDER=disabled`,
-`WHATSAPP_META_ENABLED=false`, and `WHATSAPP_LIVE_SEND_ENABLED=false` until the
-official Meta credentials, approved templates, and explicit approval exist. With
-the provider disabled the worker exits with code `78`; do not start it as an
-always-restarting service until Meta is configured. The runtime image includes
-`src/` and `tsconfig.json` so the worker can import the application modules.
+Share the API's `DATABASE_URL`, `JWT_SECRET` (the shared env loader requires it),
+and the WhatsApp variables. The worker needs at minimum
+`WHATSAPP_PROVIDER=meta-cloud-api` and `WHATSAPP_META_ENABLED=true` to start;
+when those are disabled it exits with code `78`, so do not start it as an
+always-restarting service until Meta is configured. Set the canonical Meta names
+on the worker (aliases are not used by the provider):
+
+- `WHATSAPP_META_VERIFY_TOKEN`
+- `WHATSAPP_META_APP_SECRET`
+- `WHATSAPP_META_WABA_ID`
+- `WHATSAPP_META_PHONE_NUMBER_ID`
+- `WHATSAPP_META_ACCESS_TOKEN`
+- `WHATSAPP_META_GRAPH_VERSION`
+- `WHATSAPP_APPROVED_TEMPLATES` (for template replies; `name:language,...`)
+
+Keep `WHATSAPP_LIVE_SEND_ENABLED=false` until receiving is verified and Meta
+credentials/templates are ready; inbound messages and queued automatic replies
+will still be recorded, but nothing is sent. Set
+`WHATSAPP_LIVE_SEND_ENABLED=true` only when you want the worker to send queued
+replies/messages. The runtime image includes `src/` and `tsconfig.json` so the
+worker can import the application modules.
+
+Then in the Meta app dashboard configure the WhatsApp webhook callback URL as
+`https://<api-service-domain>/webhooks/whatsapp` with the same verify token and
+subscribe to the `messages` webhook field. Verify `/whatsapp/health` in the admin
+Control Center shows the worker heartbeat as `alive` after both services start.
 
 ## 5. Maintenance
 

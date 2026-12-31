@@ -1,7 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 import { prisma, TRANSACTION_OPTIONS } from '../../../core/database/index.js';
+import {
+  notifyQuietly,
+  type NotificationInput,
+} from '../../notifications/services/notifications.service.js';
 import { normalizeMetaPhone, type NormalizedMetaWebhookEvent } from '../providers/meta-cloud-api.js';
+import { queueInboundAutoReply } from './auto-reply.service.js';
 
 const INBOX_LEASE_MS = 60_000;
 const MAX_INBOX_ATTEMPTS = 8;
@@ -61,7 +66,10 @@ export async function processWhatsappInboxBatch(options: { max?: number; now?: D
     if (claimed.count !== 1) continue;
 
     try {
-      await processClaimedInboxEvent(candidate.id, lockToken, now);
+      const notifications = await processClaimedInboxEvent(candidate.id, lockToken, now);
+      for (const notification of notifications) {
+        await notifyQuietly(notification);
+      }
       results.push({ id: candidate.id, status: 'processed' });
     } catch (error) {
       const code = error instanceof RetryInboxEvent ? error.code : 'inbox_processing_failed';
@@ -106,7 +114,13 @@ class RetryInboxEvent extends Error {
   }
 }
 
-async function processClaimedInboxEvent(eventId: bigint, lockToken: string, now: Date) {
+async function processClaimedInboxEvent(
+  eventId: bigint,
+  lockToken: string,
+  now: Date,
+): Promise<NotificationInput[]> {
+  let queuedNotification: NotificationInput | undefined;
+
   await prisma.$transaction(async (tx) => {
     const event = await tx.whatsapp_events.findUnique({ where: { id: eventId } });
     if (!event || event.status !== 'processing' || event.lock_token !== lockToken) {
@@ -114,7 +128,19 @@ async function processClaimedInboxEvent(eventId: bigint, lockToken: string, now:
     }
 
     if (event.event_type === 'message') {
-      await persistIncomingMessage(tx, event);
+      const incoming = await persistIncomingMessage(tx, event);
+      if (incoming.inserted && incoming.messageType === 'text' && incoming.text.trim()) {
+        const reply = await queueInboundAutoReply({
+          db: tx,
+          threadId: incoming.threadId,
+          customerId: incoming.customerId,
+          phone: incoming.phone,
+          providerMessageId: incoming.providerMessageId,
+          text: incoming.text,
+          now,
+        });
+        if (reply.notification) queuedNotification = reply.notification;
+      }
     } else if (event.event_type === 'status') {
       await persistDeliveryStatus(tx, event, now);
     }
@@ -132,7 +158,19 @@ async function processClaimedInboxEvent(eventId: bigint, lockToken: string, now:
     });
     if (completed.count !== 1) throw new RetryInboxEvent('inbox_lease_lost');
   }, TRANSACTION_OPTIONS);
+
+  return queuedNotification ? [queuedNotification] : [];
 }
+
+type PersistedIncomingMessage = {
+  inserted: boolean;
+  threadId: number;
+  customerId: number | null;
+  phone: string;
+  providerMessageId: string;
+  text: string;
+  messageType: 'text' | 'image' | 'media_group' | 'system';
+};
 
 async function persistIncomingMessage(
   tx: Prisma.TransactionClient,
@@ -140,7 +178,7 @@ async function persistIncomingMessage(
     id: bigint;
     payload: Prisma.JsonValue | null;
   },
-) {
+): Promise<PersistedIncomingMessage> {
   const payload = readPayload(event.payload);
   if (
     payload.kind !== 'message'
@@ -244,6 +282,16 @@ async function persistIncomingMessage(
     where: { id: event.id },
     data: { thread_id: thread.id, customer_id: thread.customer_id ?? customerId },
   });
+
+  return {
+    inserted: !existingMessage,
+    threadId: thread.id,
+    customerId: thread.customer_id ?? customerId,
+    phone,
+    providerMessageId: payload.providerMessageId,
+    text: payload.text,
+    messageType: normalizeMessageType(payload.messageType),
+  };
 }
 
 async function persistDeliveryStatus(
@@ -309,7 +357,7 @@ function readPayload(value: Prisma.JsonValue | null): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function normalizeMessageType(value: string) {
+function normalizeMessageType(value: string): 'text' | 'image' | 'media_group' | 'system' {
   if (value === 'image' || value === 'media_group') return value;
   if (value === 'text') return 'text';
   return 'system';

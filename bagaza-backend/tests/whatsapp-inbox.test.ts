@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { prismaMock, transactionOptions } = vi.hoisted(() => ({
   prismaMock: {
@@ -13,7 +13,15 @@ const { prismaMock, transactionOptions } = vi.hoisted(() => ({
       updateMany: vi.fn(),
     },
     whatsapp_threads: { create: vi.fn(), findFirst: vi.fn(), update: vi.fn() },
-    whatsapp_messages: { create: vi.fn(), findUnique: vi.fn(), update: vi.fn() },
+    whatsapp_messages: {
+      count: vi.fn(),
+      create: vi.fn(),
+      findUnique: vi.fn(),
+      update: vi.fn(),
+      upsert: vi.fn(),
+    },
+    whatsapp_automation_settings: { findFirst: vi.fn() },
+    whatsapp_keyword_triggers: { findMany: vi.fn() },
   },
   transactionOptions: { maxWait: 10_000, timeout: 20_000 },
 }));
@@ -41,6 +49,14 @@ const incomingEvent: NormalizedMetaWebhookEvent = {
 };
 
 describe('WhatsApp durable inbox', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prismaMock.whatsapp_messages.count.mockResolvedValue(0);
+    prismaMock.whatsapp_messages.upsert.mockResolvedValue({ id: 40 });
+    prismaMock.whatsapp_automation_settings.findFirst.mockResolvedValue(null);
+    prismaMock.whatsapp_keyword_triggers.findMany.mockResolvedValue([]);
+  });
+
   afterEach(() => vi.clearAllMocks());
 
   it('persists normalized events with a hashed deduplication key', async () => {
@@ -99,6 +115,21 @@ describe('WhatsApp durable inbox', () => {
     expect(prismaMock.whatsapp_threads.update).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({ unread_count: { increment: 1 } }),
     }));
+    expect(prismaMock.whatsapp_messages.upsert).toHaveBeenCalledWith({
+      where: { idempotency_key: expect.stringMatching(/^auto-reply:[a-f0-9]{48}$/) },
+      update: {},
+      create: expect.objectContaining({
+        thread_id: 21,
+        customer_id: 7,
+        phone: '+201012345678',
+        message_type: 'text',
+        sender: 'bot',
+        direction: 'outbound',
+        status: 'queued',
+        metadata: { kind: 'auto_reply', reason: 'intent:greeting' },
+      }),
+    });
+    expect(prismaMock.whatsapp_messages.upsert.mock.calls[0]?.[0]?.create.message).toContain('BAGAZA');
     expect(prismaMock.$transaction).toHaveBeenCalledWith(expect.any(Function), transactionOptions);
   });
 
@@ -160,6 +191,9 @@ describe('WhatsApp durable inbox', () => {
     expect(prismaMock.whatsapp_threads.create).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({ customer_id: null }),
     }));
+    expect(prismaMock.whatsapp_messages.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      create: expect.objectContaining({ customer_id: null }),
+    }));
   });
 
   it('reclaims expired processing leases after a worker restart', async () => {
@@ -186,6 +220,7 @@ describe('WhatsApp durable inbox', () => {
       }),
     }));
     expect(prismaMock.whatsapp_messages.create).not.toHaveBeenCalled();
+    expect(prismaMock.whatsapp_messages.upsert).not.toHaveBeenCalled();
   });
 
   it('applies a delivery receipt to the matching outbound provider message', async () => {
@@ -224,5 +259,6 @@ describe('WhatsApp durable inbox', () => {
         delivered_at: new Date(1760000100 * 1000),
       }),
     }));
+    expect(prismaMock.whatsapp_messages.upsert).not.toHaveBeenCalled();
   });
 });
